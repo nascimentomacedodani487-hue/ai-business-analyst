@@ -1,0 +1,588 @@
+"""Engenharia de atributos para os experimentos de delivery.
+
+Este módulo transforma as tabelas relacionais do dataset em uma matriz
+de atributos, respeitando o instante em que cada informação estaria
+disponível em um cenário de previsão.
+
+Responsabilidades:
+- Definir o catálogo de features do dataset de delivery.
+- Selecionar features compatíveis com o instante de previsão.
+- Combinar as tabelas relacionais por suas chaves.
+- Derivar atributos temporais e tempo de cadastro do cliente.
+- Excluir identificadores e variáveis de resultado da matriz preditora.
+
+Não realiza treinamento, imputação, codificação de categorias ou acesso
+direto ao banco de dados.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from .schemas import (
+    FeatureAvailabilityMode,
+    FeatureDefinition,
+    PredictionMoment,
+    validate_feature_availability,
+)
+
+_MOMENT_ORDER: dict[PredictionMoment, int] = {
+    PredictionMoment.FORECAST_ORIGIN: 0,
+    PredictionMoment.ORDER_CREATED: 1,
+    PredictionMoment.COURIER_ASSIGNED: 2,
+    PredictionMoment.RESTAURANT_DEPARTURE: 3,
+    PredictionMoment.DELIVERY_COMPLETED: 4,
+}
+
+_ROW_POSITION_COLUMN = "__ml_feature_row_position__"
+_MERGE_INDICATOR_COLUMN = "__ml_feature_merge_status__"
+
+
+# ---------------------------------------------------------------------------
+# Catálogo de features
+# ---------------------------------------------------------------------------
+
+
+_DELIVERY_FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        name="order_hour",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Hora do dia em que o pedido foi criado.",
+    ),
+    FeatureDefinition(
+        name="order_day_of_week",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Dia da semana do pedido: segunda-feira=0 até domingo=6.",
+    ),
+    FeatureDefinition(
+        name="order_month",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Mês de criação do pedido.",
+    ),
+    FeatureDefinition(
+        name="is_weekend",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Indica se o pedido foi criado em sábado ou domingo.",
+    ),
+    FeatureDefinition(
+        name="city",
+        source="orders.city",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Cidade associada ao pedido.",
+    ),
+    FeatureDefinition(
+        name="items_total",
+        source="orders.items_total",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Valor total dos itens antes de taxa e desconto.",
+    ),
+    FeatureDefinition(
+        name="delivery_fee",
+        source="orders.delivery_fee",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Taxa de entrega do pedido.",
+    ),
+    FeatureDefinition(
+        name="discount",
+        source="orders.discount",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Valor do desconto aplicado ao pedido.",
+    ),
+    FeatureDefinition(
+        name="payment_method",
+        source="orders.payment_method",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Método de pagamento do pedido.",
+    ),
+    FeatureDefinition(
+        name="restaurant_category",
+        source="restaurants.category",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Categoria do restaurante.",
+    ),
+    FeatureDefinition(
+        name="restaurant_avg_rating",
+        source="restaurants.avg_rating",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Avaliação média disponível para o restaurante.",
+    ),
+    FeatureDefinition(
+        name="customer_tenure_days",
+        source="customers.signup_date + orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description="Dias completos entre cadastro do cliente e pedido.",
+    ),
+    FeatureDefinition(
+        name="distance_km",
+        source="orders.distance_km",
+        available_at=PredictionMoment.COURIER_ASSIGNED,
+        availability_mode=FeatureAvailabilityMode.CONDITIONAL,
+        description="Distância restaurante-cliente registrada no pedido.",
+    ),
+    FeatureDefinition(
+        name="vehicle",
+        source="couriers.vehicle",
+        available_at=PredictionMoment.COURIER_ASSIGNED,
+        availability_mode=FeatureAvailabilityMode.CONDITIONAL,
+        description="Tipo de veículo do entregador atribuído.",
+    ),
+    FeatureDefinition(
+        name="prep_minutes",
+        source="orders.prep_minutes",
+        available_at=PredictionMoment.RESTAURANT_DEPARTURE,
+        description="Duração observada do preparo, disponível após sua conclusão.",
+    ),
+    FeatureDefinition(
+        name="is_raining",
+        source="orders.is_raining",
+        available_at=PredictionMoment.DELIVERY_COMPLETED,
+        availability_mode=FeatureAvailabilityMode.RETROSPECTIVE,
+        description=(
+            "Indicador de chuva realizada no dia; "
+            "disponível apenas em análises retrospectivas."
+        ),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Validação dos argumentos e das tabelas
+# ---------------------------------------------------------------------------
+
+
+def _coerce_prediction_moment(
+    prediction_moment: PredictionMoment | str,
+) -> PredictionMoment:
+    """Converte o instante de previsão ou apresenta erro explícito."""
+
+    try:
+        return PredictionMoment(prediction_moment)
+    except (TypeError, ValueError) as exc:
+        allowed = ", ".join(moment.value for moment in PredictionMoment)
+        raise ValueError(
+            f"prediction_moment inválido: {prediction_moment!r}. "
+            f"Valores permitidos: {allowed}."
+        ) from exc
+
+
+def _require_dataframe(
+    dataframe: pd.DataFrame,
+    name: str,
+    required_columns: set[str],
+) -> None:
+    """Valida o tipo da tabela e a existência das colunas necessárias."""
+
+    if not isinstance(dataframe, pd.DataFrame):
+        raise TypeError(f"'{name}' deve ser um pandas.DataFrame.")
+
+    if not dataframe.columns.is_unique:
+        raise ValueError(f"'{name}' não pode possuir nomes de colunas duplicados.")
+
+    missing_columns = required_columns.difference(dataframe.columns)
+
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(
+            f"A tabela '{name}' não possui as colunas obrigatórias: {missing}."
+        )
+
+
+def _validate_unique_key(
+    dataframe: pd.DataFrame,
+    key: str,
+    table_name: str,
+) -> None:
+    """Impede chaves primárias ou dimensionais ausentes e duplicadas."""
+
+    if dataframe[key].isna().any():
+        raise ValueError(
+            f"A coluna '{key}' da tabela '{table_name}' contém valores nulos."
+        )
+
+    if dataframe[key].duplicated().any():
+        raise ValueError(
+            f"A coluna '{key}' da tabela '{table_name}' contém valores duplicados."
+        )
+
+
+def _merge_dimension(
+    orders: pd.DataFrame,
+    dimension: pd.DataFrame,
+    *,
+    table_name: str,
+    key: str,
+    attributes: tuple[str, ...],
+    attribute_aliases: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Executa um relacionamento muitos-para-um com integridade validada.
+
+    attribute_aliases permite utilizar nomes explícitos no resultado,
+    sem alterar os nomes originais das colunas da dimensão recebida.
+    """
+
+    _require_dataframe(
+        dimension,
+        table_name,
+        {key, *attributes},
+    )
+    _validate_unique_key(dimension, key, table_name)
+
+    aliases = attribute_aliases or {}
+
+    if not isinstance(aliases, dict):
+        raise TypeError("'attribute_aliases' deve ser um dicionário.")
+
+    unknown_aliases = set(aliases).difference(attributes)
+
+    if unknown_aliases:
+        raise ValueError(
+            "Existem aliases para atributos não selecionados: "
+            f"{sorted(unknown_aliases)}."
+        )
+
+    if any(
+        not isinstance(alias, str) or not alias.strip() for alias in aliases.values()
+    ):
+        raise ValueError("Os aliases devem ser textos não vazios.")
+
+    renamed_attributes = tuple(
+        aliases.get(attribute, attribute) for attribute in attributes
+    )
+
+    if key in renamed_attributes:
+        raise ValueError(f"Um alias de atributo não pode utilizar a chave '{key}'.")
+
+    if len(renamed_attributes) != len(set(renamed_attributes)):
+        raise ValueError(
+            f"A dimensão '{table_name}' possui aliases de atributos duplicados."
+        )
+
+    if _MERGE_INDICATOR_COLUMN in orders.columns:
+        raise ValueError(
+            f"A tabela de pedidos contém a coluna reservada "
+            f"'{_MERGE_INDICATOR_COLUMN}'."
+        )
+
+    if _MERGE_INDICATOR_COLUMN in dimension.columns:
+        raise ValueError(
+            f"A dimensão '{table_name}' contém a coluna reservada "
+            f"'{_MERGE_INDICATOR_COLUMN}'."
+        )
+
+    overlapping_columns = set(renamed_attributes).intersection(orders.columns)
+
+    if overlapping_columns:
+        overlapping = ", ".join(sorted(overlapping_columns))
+        raise ValueError(
+            f"Colunas da dimensão '{table_name}' já existem na tabela "
+            f"de pedidos: {overlapping}."
+        )
+
+    dimension_view = dimension.loc[:, [key, *attributes]].rename(columns=aliases)
+
+    merged = orders.merge(
+        dimension_view,
+        how="left",
+        on=key,
+        validate="many_to_one",
+        sort=False,
+        indicator=_MERGE_INDICATOR_COLUMN,
+    )
+
+    unmatched = merged[_MERGE_INDICATOR_COLUMN].ne("both")
+
+    if unmatched.any():
+        examples = merged.loc[unmatched, key].drop_duplicates().head(5).tolist()
+        raise ValueError(
+            f"Existem pedidos sem correspondência na dimensão '{table_name}'. "
+            f"Exemplos de chaves: {examples}."
+        )
+
+    return merged.drop(columns=_MERGE_INDICATOR_COLUMN)
+
+
+def _parse_datetime_column(
+    dataframe: pd.DataFrame,
+    column: str,
+    table_name: str,
+) -> pd.Series:
+    """Converte uma coluna para datetime sem inferência ambígua de formato."""
+
+    try:
+        parsed = pd.to_datetime(
+            dataframe[column],
+            format="mixed",
+            errors="raise",
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"A coluna '{table_name}.{column}' contém datas inválidas."
+        ) from exc
+
+    if parsed.isna().any():
+        raise ValueError(f"A coluna '{table_name}.{column}' contém datas ausentes.")
+
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Seleção temporal
+# ---------------------------------------------------------------------------
+
+
+def get_delivery_feature_definitions(
+    prediction_moment: PredictionMoment | str,
+    *,
+    allow_retrospective_features: bool = False,
+) -> tuple[FeatureDefinition, ...]:
+    """Retorna as features permitidas no instante de previsão informado.
+
+    Features posteriores ao instante de previsão são automaticamente
+    excluídas.
+
+    Features retrospectivas permanecem excluídas por padrão. Sua inclusão
+    exige allow_retrospective_features=True.
+
+    FORECAST_ORIGIN não é suportado por este catálogo de pedidos individuais.
+    A engenharia de atributos de previsão de demanda deverá ter um contrato
+    próprio para séries temporais agregadas.
+    """
+
+    moment = _coerce_prediction_moment(prediction_moment)
+
+    if moment is PredictionMoment.FORECAST_ORIGIN:
+        raise ValueError(
+            "FORECAST_ORIGIN não é aplicável à engenharia de atributos "
+            "de pedidos individuais. Utilize o conjunto específico de "
+            "features de forecasting."
+        )
+
+    if not isinstance(allow_retrospective_features, bool):
+        raise TypeError("'allow_retrospective_features' deve ser booleano.")
+
+    prediction_order = _MOMENT_ORDER[moment]
+
+    available_features = tuple(
+        feature
+        for feature in _DELIVERY_FEATURE_CATALOG
+        if (
+            feature.availability_mode is FeatureAvailabilityMode.RETROSPECTIVE
+            and allow_retrospective_features
+        )
+        or (
+            feature.availability_mode is not FeatureAvailabilityMode.RETROSPECTIVE
+            and _MOMENT_ORDER[feature.available_at] <= prediction_order
+        )
+    )
+
+    validate_feature_availability(
+        available_features,
+        moment,
+        allow_retrospective_features=allow_retrospective_features,
+    )
+
+    return available_features
+
+
+# ---------------------------------------------------------------------------
+# Construção dos atributos
+# ---------------------------------------------------------------------------
+
+
+def build_delivery_feature_frame(
+    orders: pd.DataFrame,
+    restaurants: pd.DataFrame,
+    customers: pd.DataFrame,
+    couriers: pd.DataFrame | None = None,
+    *,
+    prediction_moment: PredictionMoment | str,
+    allow_retrospective_features: bool = False,
+) -> pd.DataFrame:
+    """Constrói a matriz de atributos para previsão de pedidos de delivery.
+
+    A matriz retornada:
+    - contém somente features disponíveis no instante de previsão;
+    - utiliza order_id como índice, nunca como variável preditora;
+    - não inclui status, delivery_minutes ou customer_rating;
+    - não inclui identificadores de clientes, restaurantes ou entregadores;
+    - mantém a ordem original dos pedidos;
+    - não modifica as tabelas recebidas.
+
+    As dimensões de restaurantes e clientes são necessárias em todos os
+    instantes de previsão. A dimensão de entregadores é necessária a partir
+    do momento de atribuição do entregador.
+
+    Valores ausentes em atributos de origem são preservados para que a etapa
+    responsável pelo pipeline de pré-processamento decida como tratá-los.
+    """
+
+    moment = _coerce_prediction_moment(prediction_moment)
+
+    feature_definitions = get_delivery_feature_definitions(
+        moment,
+        allow_retrospective_features=allow_retrospective_features,
+    )
+
+    if not isinstance(orders, pd.DataFrame):
+        raise TypeError("'orders' deve ser um pandas.DataFrame.")
+
+    if orders.empty:
+        raise ValueError("'orders' não pode estar vazia.")
+
+    if _ROW_POSITION_COLUMN in orders.columns:
+        raise ValueError(
+            f"A tabela de pedidos contém a coluna interna reservada "
+            f"'{_ROW_POSITION_COLUMN}'."
+        )
+
+    required_order_columns = {
+        "order_id",
+        "order_ts",
+        "city",
+        "items_total",
+        "delivery_fee",
+        "discount",
+        "payment_method",
+        "restaurant_id",
+        "customer_id",
+    }
+
+    feature_names = {feature.name for feature in feature_definitions}
+
+    if "distance_km" in feature_names:
+        required_order_columns.update({"distance_km", "courier_id"})
+
+    if "prep_minutes" in feature_names:
+        required_order_columns.add("prep_minutes")
+
+    if "is_raining" in feature_names:
+        required_order_columns.add("is_raining")
+
+    _require_dataframe(
+        orders,
+        "orders",
+        required_order_columns,
+    )
+    _validate_unique_key(orders, "order_id", "orders")
+
+    if _MERGE_INDICATOR_COLUMN in orders.columns:
+        raise ValueError(
+            f"A tabela de pedidos contém a coluna reservada "
+            f"'{_MERGE_INDICATOR_COLUMN}'."
+        )
+
+    working = orders.copy()
+    working[_ROW_POSITION_COLUMN] = range(len(working))
+
+    working["order_ts"] = _parse_datetime_column(
+        working,
+        "order_ts",
+        "orders",
+    )
+
+    # Restaurante: aplica aliases para alinhar o resultado ao catálogo.
+    working = _merge_dimension(
+        working,
+        restaurants,
+        table_name="restaurants",
+        key="restaurant_id",
+        attributes=("category", "avg_rating"),
+        attribute_aliases={
+            "category": "restaurant_category",
+            "avg_rating": "restaurant_avg_rating",
+        },
+    )
+
+    # Cliente: usado apenas para calcular tempo de cadastro, sem expor seu ID.
+    working = _merge_dimension(
+        working,
+        customers,
+        table_name="customers",
+        key="customer_id",
+        attributes=("signup_date",),
+    )
+
+    signup_dates = _parse_datetime_column(
+        working,
+        "signup_date",
+        "customers",
+    )
+
+    try:
+        order_timezone = working["order_ts"].dt.tz
+        signup_timezone = signup_dates.dt.tz
+    except AttributeError as exc:
+        raise ValueError(
+            "As datas de pedidos e cadastros devem possuir "
+            "um formato de fuso horário consistente."
+        ) from exc
+
+    if order_timezone != signup_timezone:
+        raise ValueError(
+            "'orders.order_ts' e 'customers.signup_date' "
+            "devem utilizar fusos horários compatíveis."
+        )
+
+    customer_tenure = (working["order_ts"] - signup_dates).dt.total_seconds() // 86_400
+
+    if customer_tenure.lt(0).any():
+        raise ValueError("Existem pedidos com data anterior ao cadastro do cliente.")
+
+    working["customer_tenure_days"] = customer_tenure.astype("int64")
+
+    # Atributos derivados do timestamp de criação.
+    working["order_hour"] = working["order_ts"].dt.hour.astype("int8")
+    working["order_day_of_week"] = working["order_ts"].dt.day_of_week.astype("int8")
+    working["order_month"] = working["order_ts"].dt.month.astype("int8")
+    working["is_weekend"] = working["order_ts"].dt.day_of_week >= 5
+
+    # Distância e veículo só são incorporados após a atribuição do entregador.
+    if "vehicle" in feature_names:
+        if couriers is None:
+            raise ValueError(
+                "'couriers' é obrigatório para previsão a partir "
+                "da atribuição do entregador."
+            )
+
+        _require_dataframe(
+            orders,
+            "orders",
+            {"courier_id"},
+        )
+
+        working = _merge_dimension(
+            working,
+            couriers,
+            table_name="couriers",
+            key="courier_id",
+            attributes=("vehicle",),
+        )
+
+    # O tempo de preparo só é utilizado após sua conclusão.
+    selected_columns = [feature.name for feature in feature_definitions]
+
+    features = working.loc[:, selected_columns].copy()
+
+    # Restaura explicitamente a ordem original após os relacionamentos.
+    features[_ROW_POSITION_COLUMN] = working[_ROW_POSITION_COLUMN].to_numpy()
+    features = features.sort_values(
+        _ROW_POSITION_COLUMN,
+        kind="stable",
+    ).drop(columns=_ROW_POSITION_COLUMN)
+
+    features.index = pd.Index(
+        orders["order_id"].to_numpy(copy=True),
+        name="order_id",
+    )
+
+    return features
+
+
+__all__ = [
+    "build_delivery_feature_frame",
+    "get_delivery_feature_definitions",
+]
