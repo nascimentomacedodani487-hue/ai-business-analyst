@@ -30,6 +30,7 @@ from ai_analyst.ml.schemas import (
 )
 
 EXPERIMENT_ID = "classification-runner-test-001"
+ENGINEERED_EXPERIMENT_ID = "classification-runner-engineered-test-001"
 
 EXPECTED_MODEL_NAMES = (
     "dummy_classifier",
@@ -52,6 +53,34 @@ EXPECTED_CALIBRATION_STRATEGY = "uniform"
 EXPECTED_THRESHOLD_SELECTION_STRATEGY = "global_validation_oof_f1"
 
 EXPECTED_THRESHOLD_DIAGNOSTIC_STRATEGY = "per_window_best_f1_exploratory"
+
+EXPECTED_BASELINE_FEATURE_PROFILE = "baseline"
+EXPECTED_ENGINEERED_FEATURE_PROFILE = "cancellation_engineered"
+
+EXPECTED_BASELINE_FEATURE_COUNT = 11
+EXPECTED_ENGINEERED_FEATURE_COUNT = 16
+
+EXPECTED_CANCELLATION_FEATURES = {
+    "is_peak_hour",
+    "is_friday_to_sunday",
+    "log_items_total",
+    "has_discount",
+    "discount_rate",
+}
+
+EXPECTED_BASELINE_FEATURES = {
+    "order_hour",
+    "order_day_of_week",
+    "order_month",
+    "is_weekend",
+    "city",
+    "items_total",
+    "delivery_fee",
+    "discount",
+    "payment_method",
+    "restaurant_category",
+    "customer_tenure_days",
+}
 
 FORBIDDEN_FEATURES = {
     "order_id",
@@ -120,7 +149,7 @@ def completed_experiment(
     delivery_dataset: DeliveryDataset,
     tmp_path_factory,
 ):
-    """Executa um experimento completo e reutiliza seus resultados."""
+    """Executa um experimento baseline completo e reutiliza seus resultados."""
 
     root = tmp_path_factory.mktemp("classification-runner")
 
@@ -150,6 +179,42 @@ def completed_experiment(
     }
 
 
+@pytest.fixture(scope="module")
+def completed_engineered_experiment(
+    delivery_dataset: DeliveryDataset,
+    tmp_path_factory,
+):
+    """Executa um experimento com feature engineering habilitado."""
+
+    root = tmp_path_factory.mktemp("classification-runner-engineered")
+
+    history_store = ExperimentHistoryStore(
+        root / "history.sqlite3",
+    )
+
+    artifact_store = ArtifactStore(
+        root / "artifacts",
+    )
+
+    report = run_cancellation_classification_experiment(
+        experiment_id=ENGINEERED_EXPERIMENT_ID,
+        dataset=delivery_dataset,
+        history_store=history_store,
+        artifact_store=artifact_store,
+        model_names=EXPECTED_MODEL_NAMES,
+        random_seed=42,
+        n_jobs=1,
+        include_cancellation_features=True,
+    )
+
+    return {
+        "report": report,
+        "history": history_store,
+        "artifacts": artifact_store,
+        "root": root,
+    }
+
+
 def make_stores(tmp_path: Path):
     """Cria repositórios isolados para testes de ciclo de vida."""
 
@@ -162,6 +227,138 @@ def make_stores(tmp_path: Path):
     )
 
     return history, artifacts
+
+
+# ---------------------------------------------------------------------------
+# Integração dos perfis de features
+# ---------------------------------------------------------------------------
+
+
+def test_supervised_dataset_profiles_preserve_target_and_timestamp(
+    delivery_dataset,
+):
+    baseline, baseline_names, _ = runner_module._build_supervised_dataset(
+        delivery_dataset,
+    )
+
+    engineered, engineered_names, _ = runner_module._build_supervised_dataset(
+        delivery_dataset,
+        include_cancellation_features=True,
+    )
+
+    assert len(baseline) == len(engineered)
+
+    assert baseline["is_canceled"].equals(engineered["is_canceled"])
+
+    assert baseline["__ml_split_timestamp__"].equals(
+        engineered["__ml_split_timestamp__"]
+    )
+
+    assert EXPECTED_BASELINE_FEATURES.issubset(baseline_names)
+
+    assert EXPECTED_BASELINE_FEATURES.issubset(engineered_names)
+
+    assert set(engineered_names) - set(baseline_names) == (
+        EXPECTED_CANCELLATION_FEATURES
+    )
+
+
+def test_supervised_dataset_uses_baseline_profile_by_default(
+    delivery_dataset,
+):
+    _, feature_names, _ = runner_module._build_supervised_dataset(
+        delivery_dataset,
+    )
+
+    assert len(feature_names) == EXPECTED_BASELINE_FEATURE_COUNT
+
+    assert EXPECTED_BASELINE_FEATURES.issubset(feature_names)
+
+    assert EXPECTED_CANCELLATION_FEATURES.isdisjoint(feature_names)
+
+
+def test_supervised_dataset_adds_only_expected_cancellation_features(
+    delivery_dataset,
+):
+    _, baseline_names, _ = runner_module._build_supervised_dataset(
+        delivery_dataset,
+    )
+
+    _, engineered_names, _ = runner_module._build_supervised_dataset(
+        delivery_dataset,
+        include_cancellation_features=True,
+    )
+
+    assert len(engineered_names) == EXPECTED_ENGINEERED_FEATURE_COUNT
+
+    assert set(engineered_names) - set(baseline_names) == (
+        EXPECTED_CANCELLATION_FEATURES
+    )
+
+    assert FORBIDDEN_FEATURES.isdisjoint(engineered_names)
+
+
+def test_supervised_dataset_rejects_invalid_feature_profile_flag(
+    delivery_dataset,
+):
+    for invalid_value in (None, 1, "true", np.bool_(True)):
+        with pytest.raises(TypeError):
+            runner_module._build_supervised_dataset(
+                delivery_dataset,
+                include_cancellation_features=invalid_value,
+            )
+
+
+def test_runner_uses_baseline_profile_by_default(
+    completed_experiment,
+):
+    report = completed_experiment["report"]
+
+    assert len(report.feature_names) == EXPECTED_BASELINE_FEATURE_COUNT
+
+    assert EXPECTED_BASELINE_FEATURES.issubset(report.feature_names)
+
+    assert EXPECTED_CANCELLATION_FEATURES.isdisjoint(report.feature_names)
+
+
+def test_runner_uses_engineered_profile_when_enabled(
+    completed_engineered_experiment,
+):
+    report = completed_engineered_experiment["report"]
+
+    assert len(report.feature_names) == EXPECTED_ENGINEERED_FEATURE_COUNT
+
+    assert EXPECTED_BASELINE_FEATURES.issubset(report.feature_names)
+
+    assert EXPECTED_CANCELLATION_FEATURES.issubset(report.feature_names)
+
+    assert FORBIDDEN_FEATURES.isdisjoint(report.feature_names)
+
+
+def test_runner_engineered_profile_preserves_dataset_identity(
+    completed_engineered_experiment,
+    delivery_dataset,
+):
+    report = completed_engineered_experiment["report"]
+
+    assert report.dataset_fingerprint == delivery_dataset.metadata.fingerprint
+
+
+def test_runner_engineered_profile_keeps_validation_windows(
+    completed_engineered_experiment,
+):
+    report = completed_engineered_experiment["report"]
+
+    for model_result in report.model_results:
+        observed_windows = tuple(
+            (
+                window.test_start,
+                window.test_end,
+            )
+            for window in model_result.windows
+        )
+
+        assert observed_windows == EXPECTED_VALIDATION_WINDOWS
 
 
 # ---------------------------------------------------------------------------
@@ -648,7 +845,8 @@ def test_runner_reports_exploratory_threshold_for_each_validation_window(
     report = completed_experiment["report"]
 
     for diagnostic in report.threshold_window_diagnostics:
-        assert 0.05 <= diagnostic.window_optimal_threshold <= 0.95
+        # A grade refinada permite thresholds em todo o intervalo [0.0, 1.0].
+        assert 0.0 <= diagnostic.window_optimal_threshold <= 1.0
 
         metrics = diagnostic.window_optimal_metrics
 
@@ -834,6 +1032,61 @@ def test_runner_persists_feature_definitions_in_history(
     assert "restaurant_avg_rating" not in observed_features
 
 
+def test_runner_persists_baseline_feature_profile_in_history(
+    completed_experiment,
+):
+    history = completed_experiment["history"]
+    report = completed_experiment["report"]
+
+    record = history.get_experiment(report.experiment_id)
+    hyperparameters = record.config.hyperparameters
+
+    assert hyperparameters["feature_profile"] == EXPECTED_BASELINE_FEATURE_PROFILE
+
+    assert hyperparameters["include_cancellation_features"] is False
+
+    assert hyperparameters["feature_count"] == EXPECTED_BASELINE_FEATURE_COUNT
+
+    assert tuple(hyperparameters["feature_names"]) == report.feature_names
+
+
+def test_runner_persists_engineered_feature_profile_in_history(
+    completed_engineered_experiment,
+):
+    history = completed_engineered_experiment["history"]
+    report = completed_engineered_experiment["report"]
+
+    record = history.get_experiment(report.experiment_id)
+    hyperparameters = record.config.hyperparameters
+
+    assert hyperparameters["feature_profile"] == EXPECTED_ENGINEERED_FEATURE_PROFILE
+
+    assert hyperparameters["include_cancellation_features"] is True
+
+    assert hyperparameters["feature_count"] == EXPECTED_ENGINEERED_FEATURE_COUNT
+
+    assert tuple(hyperparameters["feature_names"]) == report.feature_names
+
+    assert set(report.feature_names).issuperset(EXPECTED_CANCELLATION_FEATURES)
+
+
+def test_runner_persists_engineered_feature_definitions_in_history(
+    completed_engineered_experiment,
+):
+    history = completed_engineered_experiment["history"]
+    report = completed_engineered_experiment["report"]
+
+    record = history.get_experiment(report.experiment_id)
+
+    observed_features = tuple(feature.name for feature in record.config.features)
+
+    assert observed_features == report.feature_names
+
+    assert EXPECTED_CANCELLATION_FEATURES.issubset(observed_features)
+
+    assert "restaurant_avg_rating" not in observed_features
+
+
 def test_runner_persists_calibration_configuration_in_history(
     completed_experiment,
 ):
@@ -974,6 +1227,46 @@ def test_runner_persists_final_pipeline_artifact(
     assert metadata.feature_names == report.feature_names
 
 
+def test_runner_persists_baseline_feature_profile_in_artifact_metadata(
+    completed_experiment,
+):
+    artifacts = completed_experiment["artifacts"]
+    report = completed_experiment["report"]
+
+    metadata = artifacts.verify(report.experiment_id)
+    hyperparameters = metadata.hyperparameters
+
+    assert hyperparameters["feature_profile"] == EXPECTED_BASELINE_FEATURE_PROFILE
+
+    assert hyperparameters["include_cancellation_features"] is False
+
+    assert hyperparameters["feature_count"] == EXPECTED_BASELINE_FEATURE_COUNT
+
+    assert tuple(hyperparameters["feature_names"]) == report.feature_names
+
+
+def test_runner_persists_engineered_feature_profile_in_artifact_metadata(
+    completed_engineered_experiment,
+):
+    artifacts = completed_engineered_experiment["artifacts"]
+    report = completed_engineered_experiment["report"]
+
+    metadata = artifacts.verify(report.experiment_id)
+    hyperparameters = metadata.hyperparameters
+
+    assert hyperparameters["feature_profile"] == EXPECTED_ENGINEERED_FEATURE_PROFILE
+
+    assert hyperparameters["include_cancellation_features"] is True
+
+    assert hyperparameters["feature_count"] == EXPECTED_ENGINEERED_FEATURE_COUNT
+
+    assert tuple(hyperparameters["feature_names"]) == report.feature_names
+
+    assert metadata.feature_names == report.feature_names
+
+    assert EXPECTED_CANCELLATION_FEATURES.issubset(metadata.feature_names)
+
+
 def test_runner_persists_calibration_configuration_in_artifact_metadata(
     completed_experiment,
 ):
@@ -1105,10 +1398,53 @@ def test_runner_artifact_produces_probabilities(
     assert ((probabilities >= 0.0) & (probabilities <= 1.0)).all()
 
 
+def test_engineered_runner_artifact_produces_probabilities(
+    completed_engineered_experiment,
+    delivery_dataset,
+):
+    from ai_analyst.ml.features import build_delivery_feature_frame
+
+    artifacts = completed_engineered_experiment["artifacts"]
+    report = completed_engineered_experiment["report"]
+
+    model = artifacts.load_model(
+        report.experiment_id,
+        trusted=True,
+    )
+
+    features = build_delivery_feature_frame(
+        delivery_dataset.orders,
+        delivery_dataset.restaurants,
+        delivery_dataset.customers,
+        prediction_moment=PredictionMoment.ORDER_CREATED,
+        include_cancellation_features=True,
+    )
+
+    X = features.loc[:, list(report.feature_names)].head(20)
+
+    probabilities = model.predict_proba(X)
+
+    assert probabilities.shape == (20, 2)
+    assert np.isfinite(probabilities).all()
+    assert ((probabilities >= 0.0) & (probabilities <= 1.0)).all()
+
+
 def test_runner_artifact_directory_is_published(
     completed_experiment,
 ):
     report = completed_experiment["report"]
+
+    artifact_directory = Path(report.artifact_path)
+
+    assert artifact_directory.is_dir()
+    assert (artifact_directory / "model.joblib").is_file()
+    assert (artifact_directory / "metadata.json").is_file()
+
+
+def test_engineered_runner_artifact_directory_is_published(
+    completed_engineered_experiment,
+):
+    report = completed_engineered_experiment["report"]
 
     artifact_directory = Path(report.artifact_path)
 
@@ -1224,6 +1560,36 @@ def test_runner_rejects_invalid_calibration_bin_count(
             artifact_store=artifacts,
             model_names=("dummy_classifier",),
             calibration_n_bins=invalid_bins,
+            n_jobs=1,
+        )
+
+    assert history.count_experiments() == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        None,
+        1,
+        "true",
+        np.bool_(True),
+    ],
+)
+def test_runner_rejects_invalid_cancellation_feature_flag(
+    delivery_dataset,
+    tmp_path,
+    invalid_value,
+):
+    history, artifacts = make_stores(tmp_path)
+
+    with pytest.raises(TypeError):
+        run_cancellation_classification_experiment(
+            experiment_id="invalid-feature-profile-001",
+            dataset=delivery_dataset,
+            history_store=history,
+            artifact_store=artifacts,
+            model_names=("dummy_classifier",),
+            include_cancellation_features=invalid_value,
             n_jobs=1,
         )
 

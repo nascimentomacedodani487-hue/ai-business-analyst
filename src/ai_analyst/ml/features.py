@@ -9,6 +9,7 @@ Responsabilidades:
 - Selecionar features compatíveis com o instante de previsão.
 - Combinar as tabelas relacionais por suas chaves.
 - Derivar atributos temporais e tempo de cadastro do cliente.
+- Construir features experimentais para classificação de cancelamentos.
 - Excluir identificadores e variáveis de resultado das matrizes preditoras.
 
 Não realiza treinamento, imputação, codificação de categorias ou acesso
@@ -40,8 +41,12 @@ _MOMENT_ORDER: dict[PredictionMoment, int] = {
 _ROW_POSITION_COLUMN = "__ml_feature_row_position__"
 _MERGE_INDICATOR_COLUMN = "__ml_feature_merge_status__"
 
-# O horário é conhecido no momento da criação do pedido.
+# Horários operacionais de pico conhecidos no momento da criação do pedido.
 PREPARATION_PEAK_HOURS: tuple[int, ...] = (12, 13, 19, 20)
+
+# O contrato do gerador v2 considera sexta-feira, sábado e domingo
+# como dias com efeito adicional sobre a probabilidade de cancelamento.
+CANCELLATION_PEAK_HOURS: tuple[int, ...] = PREPARATION_PEAK_HOURS
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +156,47 @@ _DELIVERY_FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
             "Indicador de chuva realizada no dia; "
             "disponível apenas em análises retrospectivas."
         ),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Catálogo experimental de features para classificação de cancelamentos
+# ---------------------------------------------------------------------------
+
+
+_CANCELLATION_FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        name="is_peak_hour",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=(
+            "Indica se o pedido foi criado em um horário de pico: 12h, 13h, 19h ou 20h."
+        ),
+    ),
+    FeatureDefinition(
+        name="is_friday_to_sunday",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=("Indica se o pedido foi criado entre sexta-feira e domingo."),
+    ),
+    FeatureDefinition(
+        name="log_items_total",
+        source="log(orders.items_total)",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=("Logaritmo natural do valor total dos itens do pedido."),
+    ),
+    FeatureDefinition(
+        name="has_discount",
+        source="orders.discount",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=("Indica se o pedido recebeu um desconto positivo."),
+    ),
+    FeatureDefinition(
+        name="discount_rate",
+        source="orders.discount / orders.items_total",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=("Proporção do valor descontado em relação ao valor dos itens."),
     ),
 )
 
@@ -422,6 +468,169 @@ def _parse_datetime_column(
 
 
 # ---------------------------------------------------------------------------
+# Derivação das features experimentais de cancelamento
+# ---------------------------------------------------------------------------
+
+
+def _numeric_values_for_engineering(
+    values: pd.Series,
+    *,
+    source_name: str,
+) -> np.ndarray:
+    """Converte uma variável de origem para float64 com validação.
+
+    Valores ausentes são preservados como NaN. Infinitos, valores
+    booleanos e conteúdos não numéricos são rejeitados.
+    """
+
+    non_missing = values.dropna()
+
+    if non_missing.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+        raise ValueError(f"A coluna '{source_name}' não pode conter valores booleanos.")
+
+    try:
+        numeric_values = pd.to_numeric(
+            values,
+            errors="raise",
+        )
+
+        result = numeric_values.to_numpy(
+            dtype=np.float64,
+            na_value=np.nan,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"A coluna '{source_name}' deve possuir valores numéricos válidos."
+        ) from exc
+
+    if np.isinf(result).any():
+        raise ValueError(
+            f"A coluna '{source_name}' não pode possuir valores infinitos."
+        )
+
+    return result
+
+
+def _add_cancellation_features(
+    working: pd.DataFrame,
+) -> pd.DataFrame:
+    """Adiciona features experimentais disponíveis em ORDER_CREATED.
+
+    As transformações são determinísticas e utilizam somente informações
+    disponíveis no momento de criação do pedido.
+
+    Valores ausentes nas variáveis financeiras são preservados como
+    ausentes nas features derivadas correspondentes.
+
+    O cálculo de log_items_total exige valores estritamente positivos.
+    O cálculo de discount_rate também exige items_total positivo.
+    """
+
+    derived = working.copy()
+
+    # ---------------------------------------------------------------
+    # Indicadores temporais
+    # ---------------------------------------------------------------
+
+    order_hours = derived["order_ts"].dt.hour
+
+    derived["is_peak_hour"] = order_hours.isin(CANCELLATION_PEAK_HOURS).astype("int8")
+
+    derived["is_friday_to_sunday"] = (
+        derived["order_ts"].dt.day_of_week.ge(4).astype("int8")
+    )
+
+    # ---------------------------------------------------------------
+    # Transformações do valor dos itens
+    # ---------------------------------------------------------------
+
+    items_total = _numeric_values_for_engineering(
+        derived["items_total"],
+        source_name="orders.items_total",
+    )
+
+    missing_items = np.isnan(items_total)
+    invalid_items = (~missing_items) & (items_total <= 0.0)
+
+    if invalid_items.any():
+        raise ValueError(
+            "'orders.items_total' deve ser positivo para calcular "
+            "'log_items_total' e 'discount_rate'."
+        )
+
+    log_items_total = np.full(
+        shape=items_total.shape,
+        fill_value=np.nan,
+        dtype=np.float64,
+    )
+
+    np.log(
+        items_total,
+        out=log_items_total,
+        where=~missing_items,
+    )
+
+    derived["log_items_total"] = pd.Series(
+        log_items_total,
+        index=derived.index,
+    )
+
+    # ---------------------------------------------------------------
+    # Transformações do desconto
+    # ---------------------------------------------------------------
+
+    discount = _numeric_values_for_engineering(
+        derived["discount"],
+        source_name="orders.discount",
+    )
+
+    missing_discount = np.isnan(discount)
+    invalid_discount = (~missing_discount) & (discount < 0.0)
+
+    if invalid_discount.any():
+        raise ValueError("'orders.discount' não pode possuir valores negativos.")
+
+    has_discount_values = [
+        pd.NA if is_missing else bool(value > 0.0)
+        for value, is_missing in zip(
+            discount,
+            missing_discount,
+            strict=True,
+        )
+    ]
+
+    derived["has_discount"] = pd.Series(
+        pd.array(
+            has_discount_values,
+            dtype="boolean",
+        ),
+        index=derived.index,
+    )
+
+    valid_discount_rate = (~missing_discount) & (~missing_items)
+
+    discount_rate = np.full(
+        shape=discount.shape,
+        fill_value=np.nan,
+        dtype=np.float64,
+    )
+
+    np.divide(
+        discount,
+        items_total,
+        out=discount_rate,
+        where=valid_discount_rate,
+    )
+
+    derived["discount_rate"] = pd.Series(
+        discount_rate,
+        index=derived.index,
+    )
+
+    return derived
+
+
+# ---------------------------------------------------------------------------
 # Seleção temporal
 # ---------------------------------------------------------------------------
 
@@ -430,6 +639,7 @@ def get_delivery_feature_definitions(
     prediction_moment: PredictionMoment | str,
     *,
     allow_retrospective_features: bool = False,
+    include_cancellation_features: bool = False,
 ) -> tuple[FeatureDefinition, ...]:
     """Retorna as features permitidas no instante de previsão informado.
 
@@ -438,6 +648,18 @@ def get_delivery_feature_definitions(
 
     Features retrospectivas permanecem excluídas por padrão. Sua inclusão
     exige allow_retrospective_features=True.
+
+    O perfil experimental include_cancellation_features=True acrescenta
+    cinco features derivadas para classificação de cancelamentos:
+
+    - is_peak_hour;
+    - is_friday_to_sunday;
+    - log_items_total;
+    - has_discount;
+    - discount_rate.
+
+    Esse perfil é permitido exclusivamente em ORDER_CREATED. Por padrão,
+    o catálogo original permanece inalterado.
 
     FORECAST_ORIGIN não é suportado por este catálogo de pedidos individuais.
     A engenharia de atributos de previsão de demanda deverá ter um contrato
@@ -456,6 +678,15 @@ def get_delivery_feature_definitions(
     if not isinstance(allow_retrospective_features, bool):
         raise TypeError("'allow_retrospective_features' deve ser booleano.")
 
+    if not isinstance(include_cancellation_features, bool):
+        raise TypeError("'include_cancellation_features' deve ser booleano.")
+
+    if include_cancellation_features and moment is not PredictionMoment.ORDER_CREATED:
+        raise ValueError(
+            "O perfil experimental de cancelamentos está disponível "
+            "exclusivamente para ORDER_CREATED."
+        )
+
     prediction_order = _MOMENT_ORDER[moment]
 
     available_features = tuple(
@@ -470,6 +701,12 @@ def get_delivery_feature_definitions(
             and _MOMENT_ORDER[feature.available_at] <= prediction_order
         )
     )
+
+    if include_cancellation_features:
+        available_features = (
+            *available_features,
+            *_CANCELLATION_FEATURE_CATALOG,
+        )
 
     validate_feature_availability(
         available_features,
@@ -512,6 +749,7 @@ def build_delivery_feature_frame(
     *,
     prediction_moment: PredictionMoment | str,
     allow_retrospective_features: bool = False,
+    include_cancellation_features: bool = False,
 ) -> pd.DataFrame:
     """Constrói a matriz de atributos para previsão de pedidos de delivery.
 
@@ -523,12 +761,36 @@ def build_delivery_feature_frame(
     - mantém a ordem original dos pedidos;
     - não modifica as tabelas recebidas.
 
-    As dimensões de restaurantes e clientes são necessárias em todos os
+    Dimensões de restaurantes e clientes são necessárias em todos os
     instantes de previsão. A dimensão de entregadores é necessária a partir
     do momento de atribuição do entregador.
 
     Valores ausentes em atributos de origem são preservados para que a etapa
     responsável pelo pipeline de pré-processamento decida como tratá-los.
+
+    O perfil experimental include_cancellation_features=True acrescenta
+    cinco features derivadas, exclusivamente em ORDER_CREATED. O perfil
+    permanece desativado por padrão, preservando o contrato original
+    utilizado pelos demais experimentos.
+
+    Args:
+        orders: Tabela de pedidos.
+        restaurants: Dimensão de restaurantes.
+        customers: Dimensão de clientes.
+        couriers: Dimensão de entregadores, quando necessária.
+        prediction_moment: Instante em que a previsão é realizada.
+        allow_retrospective_features: Autoriza features retrospectivas.
+        include_cancellation_features: Acrescenta features experimentais
+            específicas para classificação de cancelamentos.
+
+    Returns:
+        DataFrame com atributos disponíveis no instante de previsão,
+        indexado por order_id.
+
+    Raises:
+        TypeError: Se os argumentos possuírem tipos incompatíveis.
+        ValueError: Se houver dados inválidos, relacionamentos ausentes
+            ou incompatibilidade temporal das features.
     """
 
     moment = _coerce_prediction_moment(prediction_moment)
@@ -536,6 +798,7 @@ def build_delivery_feature_frame(
     feature_definitions = get_delivery_feature_definitions(
         moment,
         allow_retrospective_features=allow_retrospective_features,
+        include_cancellation_features=include_cancellation_features,
     )
 
     if not isinstance(orders, pd.DataFrame):
@@ -650,6 +913,11 @@ def build_delivery_feature_frame(
     working["order_day_of_week"] = working["order_ts"].dt.day_of_week.astype("int8")
     working["order_month"] = working["order_ts"].dt.month.astype("int8")
     working["is_weekend"] = working["order_ts"].dt.day_of_week >= 5
+
+    # Features experimentais específicas para classificação de cancelamentos.
+    # Permanecem fora do contrato padrão dos demais experimentos.
+    if include_cancellation_features:
+        working = _add_cancellation_features(working)
 
     # Distância e veículo só são incorporados após a atribuição do entregador.
     if "vehicle" in feature_names:
@@ -813,6 +1081,7 @@ def build_preparation_feature_frame(
 
 
 __all__ = [
+    "CANCELLATION_PEAK_HOURS",
     "PREPARATION_PEAK_HOURS",
     "build_delivery_feature_frame",
     "build_preparation_feature_frame",

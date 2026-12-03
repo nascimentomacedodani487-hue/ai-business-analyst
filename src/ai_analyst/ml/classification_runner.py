@@ -10,6 +10,7 @@ Responsabilidades:
 - Diagnosticar a calibração em cada janela e no holdout.
 - Calcular importância de features por permutação nas janelas de validação.
 - Diagnosticar a estabilidade da importância e dos rankings entre janelas.
+- Permitir perfis baseline e experimental de engenharia de features.
 - Avaliar uma única vez no holdout final.
 - Registrar métricas e configurações no histórico SQLite.
 - Persistir o pipeline final e seus metadados.
@@ -20,6 +21,10 @@ exploratórios. Não substituem o threshold global selecionado.
 A importância por permutação é calculada somente nas janelas de
 validação. Não é utilizada para selecionar o modelo, o threshold
 ou para modificar a avaliação final no holdout.
+
+O perfil experimental de cancelamentos adiciona features derivadas
+disponíveis em ORDER_CREATED. Seu uso é opcional e o baseline permanece
+como padrão.
 
 O módulo não disponibiliza endpoints de inferência e não modifica
 o dataset original.
@@ -116,8 +121,22 @@ DEFAULT_VALIDATION_WINDOWS = (
 DEFAULT_HOLDOUT_START = "2025-11-01"
 DEFAULT_HOLDOUT_END = "2025-12-31"
 
+# Perfis de features registrados no histórico e nos metadados dos artefatos.
+BASELINE_FEATURE_PROFILE = "baseline"
+CANCELLATION_FEATURE_PROFILE = "cancellation_engineered"
+
+# A grade anterior começava em 0.05. Como o melhor threshold observado
+# atingiu esse limite, ampliamos a busca para cobrir todo o intervalo
+# [0, 1], com resolução de 0.001.
+#
+# Esta grade continua sendo aplicada exclusivamente às previsões de
+# validação. O holdout não participa da seleção.
 DEFAULT_THRESHOLD_CANDIDATES = tuple(
-    round(value, 2) for value in np.arange(0.05, 1.0, 0.05)
+    float(value)
+    for value in np.round(
+        np.arange(0.0, 1.0001, 0.001),
+        3,
+    )
 )
 
 DEFAULT_CALIBRATION_N_BINS = 10
@@ -126,11 +145,16 @@ CALIBRATION_BINNING_STRATEGY = "uniform"
 THRESHOLD_SELECTION_STRATEGY = "global_validation_oof_f1"
 THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY = "per_window_best_f1_exploratory"
 
+THRESHOLD_TIE_BREAK_STRATEGY = "closest_to_0.5_then_lower"
+
 DEFAULT_PERMUTATION_IMPORTANCE_REPEATS = 10
 PERMUTATION_IMPORTANCE_METHOD = "permutation"
 PERMUTATION_IMPORTANCE_SCORING = "average_precision"
 
 EXPERIMENT_CODE_VERSION = "0.1.0"
+
+# Fallback de compatibilidade para manifestos v1 que não registram
+# generator_version nos metadados do DatasetMetadata.
 GENERATOR_VERSION = "synthetic-delivery-v1"
 
 _EXPERIMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1094,11 +1118,26 @@ class ClassificationExperimentReport:
 
 def _build_supervised_dataset(
     dataset: DeliveryDataset,
+    *,
+    include_cancellation_features: bool = False,
 ) -> tuple[pd.DataFrame, tuple[str, ...], tuple[FeatureDefinition, ...]]:
-    """Constrói X, y e metadados temporais sem utilizar features futuras."""
+    """Constrói X, y e metadados temporais sem utilizar features futuras.
+
+    O perfil baseline permanece como padrão.
+
+    Quando include_cancellation_features=True, acrescenta as cinco
+    features derivadas do perfil experimental de cancelamentos.
+
+    EXCLUDED_FEATURES continua sendo aplicado aos dois perfis. Assim,
+    features cuja disponibilidade histórica não foi comprovada não
+    entram na matriz preditora.
+    """
 
     if not isinstance(dataset, DeliveryDataset):
         raise TypeError("'dataset' deve ser um DeliveryDataset.")
+
+    if not isinstance(include_cancellation_features, bool):
+        raise TypeError("'include_cancellation_features' deve ser booleano.")
 
     orders = dataset.orders
     restaurants = dataset.restaurants
@@ -1109,6 +1148,7 @@ def _build_supervised_dataset(
     definitions = get_delivery_feature_definitions(
         prediction_moment,
         allow_retrospective_features=False,
+        include_cancellation_features=include_cancellation_features,
     )
 
     selected_definitions = tuple(
@@ -1136,6 +1176,7 @@ def _build_supervised_dataset(
         customers,
         prediction_moment=prediction_moment,
         allow_retrospective_features=False,
+        include_cancellation_features=include_cancellation_features,
     )
 
     missing_features = set(feature_names) - set(features.columns)
@@ -1775,29 +1816,85 @@ def _select_best_threshold(
     *,
     calibration_n_bins: int,
 ) -> float:
-    """Seleciona o threshold que maximiza F1 na partição fornecida."""
+    """Seleciona o threshold que maximiza F1 na partição fornecida.
 
-    candidate_results: list[tuple[float, float]] = []
+    A seleção utiliza somente as observações e probabilidades recebidas.
+    No fluxo do experimento, esses vetores são previsões OOF das janelas
+    de validação, nunca previsões do holdout.
 
-    for threshold in candidates:
-        metrics = _calculate_metrics(
-            y_true,
-            probabilities,
-            threshold=threshold,
-            calibration_n_bins=calibration_n_bins,
+    O cálculo de F1 é feito diretamente a partir da matriz de confusão.
+    Isso evita recalcular Average Precision, ROC-AUC, Brier Score,
+    Log Loss e métricas de calibração para cada threshold candidato.
+
+    O argumento calibration_n_bins é mantido no contrato interno e
+    validado, embora não seja necessário para calcular F1.
+    """
+
+    _validate_calibration_n_bins(calibration_n_bins)
+
+    normalized_targets = np.asarray(y_true)
+    normalized_probabilities = np.asarray(
+        probabilities,
+        dtype=np.float64,
+    )
+
+    if normalized_targets.ndim != 1 or normalized_probabilities.ndim != 1:
+        raise ClassificationExperimentError(
+            "Os vetores usados na seleção de threshold devem ser unidimensionais."
         )
 
-        f1_score = metrics.get("f1")
+    if len(normalized_targets) != len(normalized_probabilities):
+        raise ClassificationExperimentError(
+            "Os vetores usados na seleção de threshold possuem tamanhos diferentes."
+        )
 
-        if f1_score is None:
-            raise ClassificationExperimentError(
-                "F1 não pôde ser calculado para um candidato de threshold."
-            )
+    if len(normalized_targets) == 0:
+        raise ClassificationExperimentError(
+            "A seleção de threshold exige observações de validação."
+        )
+
+    if not np.isin(normalized_targets, [0, 1]).all():
+        raise ClassificationExperimentError(
+            "O target da seleção de threshold deve conter somente 0 e 1."
+        )
+
+    if not np.isfinite(normalized_probabilities).all():
+        raise ClassificationExperimentError(
+            "As probabilidades da seleção de threshold devem ser finitas."
+        )
+
+    if (normalized_probabilities < 0.0).any() or (normalized_probabilities > 1.0).any():
+        raise ClassificationExperimentError(
+            "As probabilidades da seleção de threshold devem estar em [0, 1]."
+        )
+
+    normalized_candidates = _validate_threshold_candidates(candidates)
+
+    candidate_results: list[tuple[float, float]] = []
+    positive_mask = normalized_targets == 1
+
+    for threshold in normalized_candidates:
+        predictions = predict_labels_from_probabilities(
+            normalized_probabilities,
+            threshold=threshold,
+            positive_label=1,
+            negative_label=0,
+        )
+
+        predicted_positive = predictions == 1
+
+        true_positive = int(np.count_nonzero(positive_mask & predicted_positive))
+        false_positive = int(np.count_nonzero(~positive_mask & predicted_positive))
+        false_negative = int(np.count_nonzero(positive_mask & ~predicted_positive))
+
+        denominator = (2 * true_positive) + false_positive + false_negative
+
+        f1_score = 0.0 if denominator == 0 else (2.0 * true_positive) / denominator
 
         candidate_results.append(
             (
                 threshold,
-                float(f1_score),
+                f1_score,
             )
         )
 
@@ -1850,6 +1947,18 @@ def _build_threshold_window_diagnostics(
             "Os vetores do diagnóstico de threshold possuem tamanhos diferentes."
         )
 
+    if len(normalized_targets) == 0:
+        raise ClassificationExperimentError(
+            "O diagnóstico de threshold exige previsões de validação."
+        )
+
+    normalized_candidates = _validate_threshold_candidates(threshold_candidates)
+
+    if selected_threshold not in normalized_candidates:
+        raise ClassificationExperimentError(
+            "O threshold selecionado precisa pertencer à grade de candidatos."
+        )
+
     diagnostics: list[ClassificationThresholdWindowDiagnostic] = []
     offset = 0
 
@@ -1880,7 +1989,7 @@ def _build_threshold_window_diagnostics(
         window_optimal_threshold = _select_best_threshold(
             window_targets,
             window_probabilities,
-            threshold_candidates,
+            normalized_candidates,
             calibration_n_bins=calibration_n_bins,
         )
 
@@ -1917,6 +2026,42 @@ def _build_threshold_window_diagnostics(
 
     absolute_deviations = np.abs(optimal_thresholds - selected_threshold)
 
+    candidate_min = float(normalized_candidates[0])
+    candidate_max = float(normalized_candidates[-1])
+
+    selected_at_lower_boundary = math.isclose(
+        selected_threshold,
+        candidate_min,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+    selected_at_upper_boundary = math.isclose(
+        selected_threshold,
+        candidate_max,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+
+    window_optimal_at_lower_boundary_count = sum(
+        math.isclose(
+            float(threshold),
+            candidate_min,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+        for threshold in optimal_thresholds
+    )
+
+    window_optimal_at_upper_boundary_count = sum(
+        math.isclose(
+            float(threshold),
+            candidate_max,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+        for threshold in optimal_thresholds
+    )
+
     stability_metrics = {
         "window_optimal_threshold_mean": float(np.mean(optimal_thresholds)),
         "window_optimal_threshold_std": float(np.std(optimal_thresholds)),
@@ -1925,6 +2070,17 @@ def _build_threshold_window_diagnostics(
         "window_optimal_threshold_range": float(np.ptp(optimal_thresholds)),
         "window_optimal_threshold_mean_absolute_deviation": float(
             np.mean(absolute_deviations)
+        ),
+        "threshold_candidate_min": candidate_min,
+        "threshold_candidate_max": candidate_max,
+        "threshold_candidate_count": len(normalized_candidates),
+        "selected_threshold_at_lower_boundary": int(selected_at_lower_boundary),
+        "selected_threshold_at_upper_boundary": int(selected_at_upper_boundary),
+        "window_optimal_threshold_at_lower_boundary_count": (
+            window_optimal_at_lower_boundary_count
+        ),
+        "window_optimal_threshold_at_upper_boundary_count": (
+            window_optimal_at_upper_boundary_count
         ),
     }
 
@@ -1969,8 +2125,15 @@ def _history_metrics(
         ClassificationFeatureImportanceStability,
         ...,
     ],
+    model_results: tuple[ClassificationModelResult, ...],
+    selected_model: str,
 ) -> dict[str, float | int | None]:
-    """Seleciona métricas numéricas para o registro principal do histórico."""
+    """Seleciona métricas numéricas para o registro principal do histórico.
+
+    Além das métricas do modelo selecionado, registra a Average Precision
+    média e por janela de todos os modelos comparados. Isso permite auditar
+    a seleção sem depender apenas do nome do modelo escolhido.
+    """
 
     names = (
         "average_precision",
@@ -2024,6 +2187,29 @@ def _history_metrics(
             None if value is None else float(value)
         )
 
+    # Preserva as métricas de comparação de todos os modelos no histórico.
+    # Average Precision não depende de threshold, portanto os valores
+    # das janelas são diretamente comparáveis entre os classificadores.
+    for model_result in model_results:
+        prefix = f"model_comparison_{model_result.model_name}"
+
+        result[f"{prefix}_mean_validation_average_precision"] = float(
+            model_result.mean_average_precision
+        )
+        result[f"{prefix}_validation_window_count"] = len(model_result.windows)
+        result[f"{prefix}_selected"] = int(model_result.model_name == selected_model)
+
+        for window_index, window in enumerate(model_result.windows, start=1):
+            average_precision = window.metrics.get("average_precision")
+
+            result[f"{prefix}_validation_window_{window_index}_average_precision"] = (
+                None if average_precision is None else float(average_precision)
+            )
+
+            result[f"{prefix}_validation_window_{window_index}_test_count"] = int(
+                window.test_count
+            )
+
     for window_index, window in enumerate(
         feature_importance_by_window,
         start=1,
@@ -2049,6 +2235,35 @@ def _history_metrics(
         result[f"{prefix}_window_count"] = item.window_count
 
     return result
+
+
+def _serialize_model_comparison(
+    model_results: tuple[ClassificationModelResult, ...],
+    *,
+    selected_model: str,
+) -> list[dict[str, Any]]:
+    """Serializa a comparação temporal dos modelos para o artefato."""
+
+    return [
+        {
+            "model_name": model_result.model_name,
+            "mean_validation_average_precision": model_result.mean_average_precision,
+            "selected": model_result.model_name == selected_model,
+            "windows": [
+                {
+                    "test_start": window.test_start,
+                    "test_end": window.test_end,
+                    "test_count": window.test_count,
+                    "test_positive_count": window.test_positive_count,
+                    "test_prevalence": window.test_prevalence,
+                    "average_precision": window.metrics.get("average_precision"),
+                    "roc_auc": window.metrics.get("roc_auc"),
+                }
+                for window in model_result.windows
+            ],
+        }
+        for model_result in model_results
+    ]
 
 
 def _serialize_threshold_diagnostics(
@@ -2167,19 +2382,31 @@ def run_cancellation_classification_experiment(
     threshold_candidates: Sequence[float] = DEFAULT_THRESHOLD_CANDIDATES,
     calibration_n_bins: int = DEFAULT_CALIBRATION_N_BINS,
     permutation_repeats: int = DEFAULT_PERMUTATION_IMPORTANCE_REPEATS,
+    include_cancellation_features: bool = False,
 ) -> ClassificationExperimentReport:
     """Executa a comparação temporal de classificadores de cancelamento.
 
     O protocolo padrão utiliza:
     - Treinamento inicial até agosto de 2025.
     - Validação expansiva em setembro e outubro de 2025.
-    - Holdout final intocado em novembro e dezembro de 2025.
+    - Holdout final em novembro e dezembro de 2025.
+
+    O perfil de features padrão é baseline. Quando
+    include_cancellation_features=True, o experimento utiliza também
+    cinco features derivadas disponíveis em ORDER_CREATED.
+
+    A feature restaurant_avg_rating continua excluída dos dois perfis
+    enquanto sua disponibilidade histórica não for comprovada.
 
     A seleção do modelo é realizada pela média da Average Precision
     nas janelas de validação.
 
     O threshold global é selecionado pela maximização de F1 nas
     previsões agregadas das janelas de validação do modelo escolhido.
+
+    A grade padrão cobre o intervalo [0, 1] com resolução de 0.001.
+    O método registra se o threshold escolhido atingiu uma das
+    fronteiras da grade.
 
     Depois da seleção global, o executor calcula métricas de operação
     desse threshold em cada janela. Também calcula thresholds ótimos
@@ -2196,8 +2423,11 @@ def run_cancellation_classification_experiment(
     pipelines já treinados são reutilizados. Nenhuma permutação é
     executada no holdout.
 
+    A comparação de Average Precision de todos os modelos é registrada
+    no histórico e nos metadados do artefato.
+
     O pipeline final é treinado com todos os dados anteriores ao holdout
-    e avaliado uma única vez no período final.
+    e avaliado no período final.
 
     Args:
         experiment_id: Identificador único do experimento.
@@ -2214,6 +2444,8 @@ def run_cancellation_classification_experiment(
         threshold_candidates: Thresholds permitidos para seleção.
         calibration_n_bins: Quantidade de faixas uniformes de calibração.
         permutation_repeats: Número de repetições para importância por permutação.
+        include_cancellation_features: Ativa o perfil experimental de cinco
+            features derivadas. False preserva o perfil baseline original.
 
     Returns:
         Relatório imutável com resultados de validação, threshold,
@@ -2221,7 +2453,8 @@ def run_cancellation_classification_experiment(
         e holdout.
 
     Raises:
-        TypeError: Se os objetos principais possuírem tipos incompatíveis.
+        TypeError: Se os objetos principais ou configurações booleanas
+            possuírem tipos incompatíveis.
         ValueError: Se configurações ou intervalos forem inválidos.
         ClassificationExperimentError: Se uma partição não puder ser avaliada.
     """
@@ -2232,6 +2465,9 @@ def run_cancellation_classification_experiment(
 
     normalized_calibration_bins = _validate_calibration_n_bins(calibration_n_bins)
     normalized_permutation_repeats = _validate_permutation_repeats(permutation_repeats)
+
+    if not isinstance(include_cancellation_features, bool):
+        raise TypeError("'include_cancellation_features' deve ser booleano.")
 
     normalized_models = _validate_model_names(model_names)
     normalized_thresholds = _validate_threshold_candidates(
@@ -2271,6 +2507,13 @@ def run_cancellation_classification_experiment(
 
     supervised, feature_names, feature_definitions = _build_supervised_dataset(
         dataset,
+        include_cancellation_features=include_cancellation_features,
+    )
+
+    feature_profile = (
+        CANCELLATION_FEATURE_PROFILE
+        if include_cancellation_features
+        else BASELINE_FEATURE_PROFILE
     )
 
     validation_splits = expanding_window_splits(
@@ -2343,14 +2586,29 @@ def run_cancellation_classification_experiment(
     # Configuração e histórico
     # -----------------------------------------------------------------------
 
+    threshold_grid_steps = np.diff(np.asarray(normalized_thresholds, dtype=np.float64))
+
+    threshold_grid_resolution = (
+        float(np.min(threshold_grid_steps)) if threshold_grid_steps.size else None
+    )
+
     history_hyperparameters = {
         "model_names": list(normalized_models),
         "model_params": normalized_model_params,
+        "feature_profile": feature_profile,
+        "include_cancellation_features": include_cancellation_features,
+        "feature_count": len(feature_names),
+        "feature_names": list(feature_names),
         "selection_metric": "average_precision",
         "threshold_metric": "f1",
         "threshold_selection_strategy": THRESHOLD_SELECTION_STRATEGY,
         "threshold_window_diagnostic_strategy": (THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY),
+        "threshold_tie_break_strategy": THRESHOLD_TIE_BREAK_STRATEGY,
         "threshold_candidates": list(normalized_thresholds),
+        "threshold_candidate_min": normalized_thresholds[0],
+        "threshold_candidate_max": normalized_thresholds[-1],
+        "threshold_candidate_count": len(normalized_thresholds),
+        "threshold_grid_resolution": threshold_grid_resolution,
         "calibration_method": CALIBRATION_BINNING_STRATEGY,
         "calibration_n_bins": normalized_calibration_bins,
         "permutation_importance_method": PERMUTATION_IMPORTANCE_METHOD,
@@ -2372,6 +2630,11 @@ def run_cancellation_classification_experiment(
         "final_holdout_policy": "single_evaluation_after_selection",
     }
 
+    # O manifesto v1 anterior ao versionamento não armazena generator_version
+    # nos metadados carregados. Nesse caso, preservamos o valor histórico.
+    # Para v2, utilizamos a identificação explícita fornecida pelo manifesto.
+    resolved_generator_version = dataset.metadata.generator_version or GENERATOR_VERSION
+
     config = MLExperimentConfig(
         experiment_id=normalized_id,
         name=f"Classificação de cancelamentos - {normalized_id}",
@@ -2383,10 +2646,11 @@ def run_cancellation_classification_experiment(
         features=feature_definitions,
         algorithm="temporal_model_comparison",
         random_seed=normalized_seed,
-        generator_version=GENERATOR_VERSION,
+        generator_version=resolved_generator_version,
         code_version=EXPERIMENT_CODE_VERSION,
         hyperparameters=history_hyperparameters,
         allow_retrospective_features=False,
+        dataset_version=dataset.metadata.version,
     )
 
     history_store.create_experiment(config)
@@ -2427,8 +2691,10 @@ def run_cancellation_classification_experiment(
 
             validation_pipelines[model_name] = fitted_pipelines
 
+        normalized_model_results = tuple(model_results)
+
         selected_result = max(
-            enumerate(model_results),
+            enumerate(normalized_model_results),
             key=lambda item: (
                 item[1].mean_average_precision,
                 -item[0],
@@ -2574,7 +2840,7 @@ def run_cancellation_classification_experiment(
             experiment_id=normalized_id,
             dataset_fingerprint=dataset.metadata.fingerprint,
             feature_names=feature_names,
-            model_results=tuple(model_results),
+            model_results=normalized_model_results,
             selected_model=selected_model_name,
             selected_threshold=selected_threshold,
             threshold_metric="f1",
@@ -2604,18 +2870,31 @@ def run_cancellation_classification_experiment(
                 {},
             ),
             "random_seed": normalized_seed,
+            "feature_profile": feature_profile,
+            "include_cancellation_features": include_cancellation_features,
+            "feature_count": len(feature_names),
+            "feature_names": list(feature_names),
             "selected_threshold": selected_threshold,
             "threshold_metric": "f1",
             "threshold_selection_strategy": THRESHOLD_SELECTION_STRATEGY,
             "threshold_window_diagnostic_strategy": (
                 THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY
             ),
+            "threshold_tie_break_strategy": THRESHOLD_TIE_BREAK_STRATEGY,
             "threshold_candidates": list(normalized_thresholds),
+            "threshold_candidate_min": normalized_thresholds[0],
+            "threshold_candidate_max": normalized_thresholds[-1],
+            "threshold_candidate_count": len(normalized_thresholds),
+            "threshold_grid_resolution": threshold_grid_resolution,
             "threshold_stability_metrics": dict(threshold_stability_metrics),
             "threshold_window_diagnostics": _serialize_threshold_diagnostics(
                 threshold_window_diagnostics
             ),
             "selection_metric": "average_precision",
+            "model_comparison": _serialize_model_comparison(
+                normalized_model_results,
+                selected_model=selected_model_name,
+            ),
             "validation_windows": [list(window) for window in normalized_windows],
             "calibration_method": CALIBRATION_BINNING_STRATEGY,
             "calibration_n_bins": normalized_calibration_bins,
@@ -2635,6 +2914,8 @@ def run_cancellation_classification_experiment(
             threshold_stability_metrics,
             feature_importance_by_window,
             feature_importance_stability,
+            normalized_model_results,
+            selected_model_name,
         )
 
         history_result = MLExperimentResult(
