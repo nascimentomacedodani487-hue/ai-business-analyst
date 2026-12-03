@@ -6,6 +6,7 @@ Responsabilidades:
 - Calcular SHA-256 dos artefatos persistidos.
 - Verificar integridade antes de carregar modelos.
 - Publicar diretórios de experimentos por renomeação atômica.
+- Remover artefatos publicados somente após validar sua identidade.
 
 Os artefatos são armazenados fora do DuckDB original.
 
@@ -24,6 +25,7 @@ import platform
 import re
 import shutil
 import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,6 +38,7 @@ import numpy as np
 import sklearn
 
 from .schemas import MLTaskType
+from .serialization import freeze_json_value, json_safe
 
 DEFAULT_ARTIFACTS_DIR = Path("data") / "ml" / "artifacts"
 
@@ -47,6 +50,8 @@ METADATA_FILENAME = "metadata.json"
 _HASH_PATTERN = re.compile(r"^[a-fA-F0-9]{64}$")
 
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_RANDOM_SEED_MAX = 2**32 - 1
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +110,21 @@ def _validate_experiment_id(value: str) -> str:
     return identifier
 
 
+def _validate_random_seed(value: Any) -> int | None:
+    """Valida uma semente compatível com os contratos dos modelos."""
+
+    if value is None:
+        return None
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("'random_seed' deve ser um inteiro não negativo ou None.")
+
+    if not 0 <= value <= _RANDOM_SEED_MAX:
+        raise ValueError("'random_seed' deve estar entre 0 e 4294967295 ou ser None.")
+
+    return value
+
+
 def _validate_sha256(value: Any, field_name: str) -> str:
     """Valida um hash hexadecimal SHA-256."""
 
@@ -117,52 +137,15 @@ def _validate_sha256(value: Any, field_name: str) -> str:
 
 
 def _json_safe(value: Any, field_name: str = "metadata") -> Any:
-    """Converte valores para estruturas compatíveis com JSON."""
+    """Preserva a interface interna e delega a normalização compartilhada."""
 
-    if value is None or isinstance(value, (str, bool)):
-        return value
+    return json_safe(value, field_name)
 
-    if isinstance(value, np.generic):
-        return _json_safe(value.item(), field_name)
 
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist(), field_name)
+def _freeze_json_value(value: Any) -> Any:
+    """Preserva a interface interna e delega o congelamento compartilhado."""
 
-    if isinstance(value, int):
-        return value
-
-    if isinstance(value, float):
-        if not np.isfinite(value):
-            raise ValueError(f"'{field_name}' contém um número não finito.")
-
-        return value
-
-    if isinstance(value, Path):
-        return str(value)
-
-    if isinstance(value, datetime):
-        return value.isoformat()
-
-    if isinstance(value, Mapping):
-        normalized: dict[str, Any] = {}
-
-        for key, item in value.items():
-            if not isinstance(key, str) or not key.strip():
-                raise ValueError(f"'{field_name}' contém uma chave inválida.")
-
-            normalized[key] = _json_safe(
-                item,
-                f"{field_name}.{key}",
-            )
-
-        return normalized
-
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return [_json_safe(item, f"{field_name}[]") for item in value]
-
-    raise TypeError(
-        f"'{field_name}' contém um tipo incompatível com JSON: {type(value).__name__}."
-    )
+    return freeze_json_value(value)
 
 
 def _runtime_environment() -> dict[str, str]:
@@ -282,7 +265,7 @@ class ArtifactMetadata:
         if timestamp.tzinfo is None:
             raise ValueError("'created_at' deve possuir fuso horário.")
 
-        if isinstance(self.feature_names, (str, bytes)):
+        if isinstance(self.feature_names, (str, bytes, Mapping)):
             raise TypeError("'feature_names' deve ser uma sequência de textos.")
 
         normalized_features = tuple(
@@ -309,15 +292,14 @@ class ArtifactMetadata:
         object.__setattr__(
             self,
             "hyperparameters",
-            MappingProxyType(normalized_hyperparameters),
+            _freeze_json_value(normalized_hyperparameters),
         )
 
-        if self.random_seed is not None and (
-            isinstance(self.random_seed, bool)
-            or not isinstance(self.random_seed, int)
-            or self.random_seed < 0
-        ):
-            raise ValueError("'random_seed' deve ser um inteiro não negativo ou None.")
+        object.__setattr__(
+            self,
+            "random_seed",
+            _validate_random_seed(self.random_seed),
+        )
 
         if not isinstance(self.environment, Mapping):
             raise TypeError("'environment' deve ser um mapeamento.")
@@ -483,6 +465,117 @@ class ArtifactStore:
         normalized_id = _validate_experiment_id(experiment_id)
         return self._root / normalized_id
 
+    def _load_metadata_from_directory(
+        self,
+        directory: Path,
+        experiment_id: str,
+    ) -> ArtifactMetadata:
+        """Carrega metadados de um diretório de experimento específico."""
+
+        normalized_id = _validate_experiment_id(experiment_id)
+
+        if directory.is_symlink() or not directory.is_dir():
+            raise ArtifactNotFoundError(
+                f"Artefato do experimento '{normalized_id}' não encontrado."
+            )
+
+        metadata_path = directory / METADATA_FILENAME
+
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            raise ArtifactNotFoundError(
+                f"Metadados do experimento '{normalized_id}' não encontrados."
+            )
+
+        try:
+            with metadata_path.open("r", encoding="utf-8") as file:
+                data = json.load(file)
+
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ArtifactIntegrityError(
+                f"Não foi possível ler os metadados do experimento '{normalized_id}'."
+            ) from exc
+
+        metadata = ArtifactMetadata.from_dict(data)
+
+        if metadata.experiment_id != normalized_id:
+            raise ArtifactIntegrityError(
+                "O identificador dos metadados não corresponde "
+                "ao diretório do experimento."
+            )
+
+        return metadata
+
+    def _verify_directory(
+        self,
+        directory: Path,
+        metadata: ArtifactMetadata,
+    ) -> None:
+        """Verifica tamanho e SHA-256 em um diretório específico."""
+
+        artifact_path = directory / metadata.artifact_filename
+
+        if artifact_path.is_symlink() or not artifact_path.is_file():
+            raise ArtifactIntegrityError(
+                "O arquivo do modelo não existe ou não é um arquivo regular."
+            )
+
+        try:
+            actual_size = artifact_path.stat().st_size
+
+            if actual_size != metadata.artifact_size_bytes:
+                raise ArtifactIntegrityError(
+                    "O tamanho do artefato não corresponde aos metadados."
+                )
+
+            actual_hash = _calculate_file_sha256(artifact_path)
+
+        except ArtifactIntegrityError:
+            raise
+
+        except OSError as exc:
+            raise ArtifactError(
+                "Não foi possível verificar o arquivo do modelo."
+            ) from exc
+
+        if actual_hash != metadata.artifact_sha256:
+            raise ArtifactIntegrityError(
+                "O SHA-256 do artefato não corresponde aos metadados."
+            )
+
+    def _validate_rollback_directory_contents(
+        self,
+        directory: Path,
+    ) -> None:
+        """Evita remover arquivos ou diretórios inesperados durante rollback."""
+
+        expected_names = {
+            ARTIFACT_FILENAME,
+            METADATA_FILENAME,
+        }
+
+        try:
+            entries = tuple(directory.iterdir())
+
+        except OSError as exc:
+            raise ArtifactError(
+                "Não foi possível inspecionar o diretório do artefato."
+            ) from exc
+
+        observed_names = {entry.name for entry in entries}
+
+        if observed_names != expected_names:
+            raise ArtifactIntegrityError(
+                "O diretório do artefato contém arquivos inesperados "
+                "ou possui arquivos obrigatórios ausentes."
+            )
+
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                raise ArtifactIntegrityError(
+                    "O diretório do artefato contém entradas que não "
+                    "são arquivos regulares."
+                )
+
     def save_model(
         self,
         model: Any,
@@ -532,21 +625,22 @@ class ArtifactStore:
 
         normalized_id = _validate_experiment_id(experiment_id)
 
-        normalized_features = tuple(feature_names)
-
-        if isinstance(feature_names, (str, bytes)):
+        if isinstance(feature_names, (str, bytes, Mapping)):
             raise TypeError("'feature_names' deve ser uma sequência de textos.")
+
+        try:
+            normalized_features = tuple(feature_names)
+        except TypeError as exc:
+            raise TypeError(
+                "'feature_names' deve ser uma sequência de textos."
+            ) from exc
 
         normalized_hyperparameters = {} if hyperparameters is None else hyperparameters
 
         if not isinstance(normalized_hyperparameters, Mapping):
             raise TypeError("'hyperparameters' deve ser um mapeamento.")
 
-        if isinstance(random_seed, bool) or (
-            random_seed is not None
-            and (not isinstance(random_seed, int) or random_seed < 0)
-        ):
-            raise ValueError("'random_seed' deve ser um inteiro não negativo ou None.")
+        normalized_random_seed = _validate_random_seed(random_seed)
 
         # Valida os metadados antes de iniciar a gravação do modelo.
         _required_text(model_name, "model_name")
@@ -560,8 +654,12 @@ class ArtifactStore:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"'task_type' inválido: {task_type!r}.") from exc
 
-        for feature_name in normalized_features:
-            _required_text(feature_name, "feature_name")
+        normalized_features = tuple(
+            _required_text(name, "feature_name") for name in normalized_features
+        )
+
+        if len(normalized_features) != len(set(normalized_features)):
+            raise ValueError("'feature_names' não pode possuir duplicatas.")
 
         self._root.mkdir(
             parents=True,
@@ -613,7 +711,7 @@ class ArtifactStore:
                 created_at=datetime.now(timezone.utc).isoformat(),
                 feature_names=normalized_features,
                 hyperparameters=normalized_hyperparameters,
-                random_seed=random_seed,
+                random_seed=normalized_random_seed,
                 environment=_runtime_environment(),
             )
 
@@ -645,44 +743,150 @@ class ArtifactStore:
                     ignore_errors=True,
                 )
 
+    def rollback_model(
+        self,
+        metadata: ArtifactMetadata,
+    ) -> None:
+        """Despublica e remove um artefato criado por uma execução.
+
+        A operação exige os metadados devolvidos por save_model().
+
+        Antes de remover o diretório:
+        - Confirma o tipo do contrato recebido.
+        - Verifica a identidade completa dos metadados.
+        - Verifica o tamanho e o SHA-256 do modelo.
+        - Rejeita entradas inesperadas no diretório.
+        - Renomeia o diretório para uma área temporária dentro da raiz.
+        - Repete as verificações após a renomeação.
+
+        A renomeação retira atomicamente o diretório do caminho público
+        do experimento antes da limpeza física.
+
+        Se a verificação posterior à renomeação falhar, a operação tenta
+        restaurar o diretório original. Se houver conflito durante a
+        restauração, preserva o diretório em quarentena para inspeção.
+
+        Args:
+            metadata: Metadados exatos retornados por save_model().
+
+        Raises:
+            TypeError: Se metadata não for ArtifactMetadata.
+            ArtifactNotFoundError: Se o artefato não existir.
+            ArtifactIntegrityError: Se identidade ou integridade divergirem.
+            ArtifactError: Se não for possível despublicar ou limpar
+                o diretório com segurança.
+        """
+
+        if not isinstance(metadata, ArtifactMetadata):
+            raise TypeError("'metadata' deve ser ArtifactMetadata.")
+
+        normalized_id = _validate_experiment_id(metadata.experiment_id)
+
+        # Primeira verificação: o artefato público precisa corresponder
+        # integralmente aos metadados recebidos.
+        current_metadata = self.verify(normalized_id)
+
+        if current_metadata.to_dict() != metadata.to_dict():
+            raise ArtifactIntegrityError(
+                "Os metadados fornecidos não correspondem ao artefato publicado."
+            )
+
+        target_directory = self._experiment_directory(normalized_id)
+
+        self._validate_rollback_directory_contents(target_directory)
+
+        # A quarentena permanece na mesma raiz, garantindo que a
+        # renomeação ocorra dentro do mesmo sistema de arquivos.
+        quarantine_directory = (
+            self._root / f".{normalized_id}.rollback-{uuid.uuid4().hex}"
+        )
+
+        try:
+            os.rename(
+                target_directory,
+                quarantine_directory,
+            )
+
+        except FileNotFoundError as exc:
+            raise ArtifactNotFoundError(
+                f"O artefato do experimento '{normalized_id}' não está mais disponível."
+            ) from exc
+
+        except OSError as exc:
+            raise ArtifactError(
+                f"Não foi possível despublicar o artefato '{normalized_id}'."
+            ) from exc
+
+        # Após a renomeação, o conteúdo movido é verificado novamente.
+        # Isso evita remover uma publicação que tenha sido substituída
+        # ou alterada entre a primeira verificação e a retirada do diretório.
+        try:
+            moved_metadata = self._load_metadata_from_directory(
+                quarantine_directory,
+                normalized_id,
+            )
+
+            if moved_metadata.to_dict() != metadata.to_dict():
+                raise ArtifactIntegrityError(
+                    "Os metadados do diretório movido não correspondem "
+                    "ao artefato solicitado para rollback."
+                )
+
+            self._validate_rollback_directory_contents(quarantine_directory)
+
+            self._verify_directory(
+                quarantine_directory,
+                moved_metadata,
+            )
+
+        except Exception as verification_error:
+            if quarantine_directory.exists():
+                if target_directory.exists() or target_directory.is_symlink():
+                    raise ArtifactError(
+                        "A verificação do artefato movido falhou e o caminho "
+                        "original já foi ocupado. O diretório foi preservado "
+                        f"em quarentena: {quarantine_directory}."
+                    ) from verification_error
+
+                try:
+                    os.rename(
+                        quarantine_directory,
+                        target_directory,
+                    )
+
+                except OSError as restore_error:
+                    raise ArtifactError(
+                        "A verificação do artefato movido falhou e não foi "
+                        "possível restaurar o diretório original. O conteúdo "
+                        f"foi preservado em: {quarantine_directory}."
+                    ) from restore_error
+
+            raise
+
+        # O diretório já não está publicado pelo identificador do experimento.
+        # A limpeza física ocorre somente após as verificações anteriores.
+        try:
+            shutil.rmtree(quarantine_directory)
+
+        except OSError as exc:
+            raise ArtifactError(
+                "O artefato foi despublicado, mas não foi possível concluir "
+                f"a limpeza do diretório temporário: {quarantine_directory}."
+            ) from exc
+
     def load_metadata(
         self,
         experiment_id: str,
     ) -> ArtifactMetadata:
         """Carrega e valida os metadados de um experimento."""
 
-        directory = self._experiment_directory(experiment_id)
+        normalized_id = _validate_experiment_id(experiment_id)
+        directory = self._experiment_directory(normalized_id)
 
-        if directory.is_symlink() or not directory.is_dir():
-            raise ArtifactNotFoundError(
-                f"Artefato do experimento '{experiment_id}' não encontrado."
-            )
-
-        metadata_path = directory / METADATA_FILENAME
-
-        if metadata_path.is_symlink() or not metadata_path.is_file():
-            raise ArtifactNotFoundError(
-                f"Metadados do experimento '{experiment_id}' não encontrados."
-            )
-
-        try:
-            with metadata_path.open("r", encoding="utf-8") as file:
-                data = json.load(file)
-
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ArtifactIntegrityError(
-                f"Não foi possível ler os metadados do experimento '{experiment_id}'."
-            ) from exc
-
-        metadata = ArtifactMetadata.from_dict(data)
-
-        if metadata.experiment_id != experiment_id:
-            raise ArtifactIntegrityError(
-                "O identificador dos metadados não corresponde "
-                "ao diretório do experimento."
-            )
-
-        return metadata
+        return self._load_metadata_from_directory(
+            directory,
+            normalized_id,
+        )
 
     def verify(
         self,
@@ -693,26 +897,11 @@ class ArtifactStore:
         metadata = self.load_metadata(experiment_id)
 
         directory = self._experiment_directory(experiment_id)
-        artifact_path = directory / metadata.artifact_filename
 
-        if artifact_path.is_symlink() or not artifact_path.is_file():
-            raise ArtifactIntegrityError(
-                "O arquivo do modelo não existe ou não é um arquivo regular."
-            )
-
-        actual_size = artifact_path.stat().st_size
-
-        if actual_size != metadata.artifact_size_bytes:
-            raise ArtifactIntegrityError(
-                "O tamanho do artefato não corresponde aos metadados."
-            )
-
-        actual_hash = _calculate_file_sha256(artifact_path)
-
-        if actual_hash != metadata.artifact_sha256:
-            raise ArtifactIntegrityError(
-                "O SHA-256 do artefato não corresponde aos metadados."
-            )
+        self._verify_directory(
+            directory,
+            metadata,
+        )
 
         return metadata
 

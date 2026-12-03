@@ -2,7 +2,8 @@
 
 Responsabilidades:
 - Agregar pedidos por cidade e dia.
-- Preservar dias sem pedidos com contagem igual a zero.
+- Preservar dias sem pedidos com contagem igual a zero, a partir da
+  primeira data observada para cada cidade.
 - Construir atributos temporais e interações entre cidade e dia da semana.
 - Representar sazonalidade anual por componentes cíclicos.
 - Diagnosticar sobredispersão em variáveis de contagem.
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
 
 import numpy as np
@@ -55,6 +57,105 @@ def _validate_dataframe(
         )
 
 
+def _contains_boolean_values(values: Any) -> bool:
+    """Identifica valores booleanos antes de qualquer conversão numérica.
+
+    Booleanos são rejeitados como contagens porque Python e NumPy permitem
+    convertê-los implicitamente para 0 e 1.
+
+    A verificação contempla:
+    - bool e numpy.bool_ escalares;
+    - listas e tuplas;
+    - arrays NumPy;
+    - Series e Index do pandas;
+    - valores booleanos armazenados em estruturas com dtype object;
+    - tipos booleanos anuláveis do pandas.
+    """
+
+    if isinstance(values, (bool, np.bool_)):
+        return True
+
+    if isinstance(values, (pd.Series, pd.Index)):
+        if pd.api.types.is_bool_dtype(values.dtype):
+            return True
+
+        candidates = values.to_numpy(
+            dtype=object,
+            copy=False,
+        )
+    else:
+        try:
+            candidates = np.asarray(
+                values,
+                dtype=object,
+            )
+        except (TypeError, ValueError):
+            return False
+
+    return any(isinstance(value, (bool, np.bool_)) for value in candidates.flat)
+
+
+def _validate_datetime_input(
+    values: pd.Series,
+    date_column: str,
+    context: str,
+) -> None:
+    """Rejeita números e tipos incompatíveis antes da conversão para datetime.
+
+    O pandas pode interpretar inteiros e floats como nanossegundos desde
+    a época Unix. Para colunas temporais, esse comportamento é ambíguo
+    e poderia transformar números em timestamps de 1970.
+
+    Strings explícitas, objetos date/datetime e valores numpy.datetime64
+    são aceitos. Valores ausentes são tratados posteriormente pela
+    validação do resultado convertido.
+    """
+
+    if pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(
+        values.dtype
+    ):
+        raise ValueError(
+            f"A coluna temporal '{date_column}' de '{context}' não pode conter "
+            "valores numéricos ou booleanos. Utilize datas ou timestamps explícitos."
+        )
+
+    if (
+        pd.api.types.is_object_dtype(values.dtype)
+        or pd.api.types.is_string_dtype(values.dtype)
+        or isinstance(values.dtype, pd.CategoricalDtype)
+    ):
+        allowed_types = (
+            str,
+            date,
+            datetime,
+            pd.Timestamp,
+            np.datetime64,
+        )
+
+        invalid_values = [
+            value
+            for value in values.dropna().tolist()
+            if not isinstance(value, allowed_types)
+        ]
+
+        if invalid_values:
+            observed_types = ", ".join(
+                sorted({type(value).__name__ for value in invalid_values})
+            )
+            raise ValueError(
+                f"A coluna temporal '{date_column}' de '{context}' contém valores "
+                f"que não representam datas explícitas: {observed_types}. "
+                "Utilize strings de data ou objetos date/datetime."
+            )
+
+    elif not pd.api.types.is_datetime64_any_dtype(values.dtype):
+        raise ValueError(
+            f"A coluna temporal '{date_column}' de '{context}' possui "
+            f"um tipo não suportado: {values.dtype}. "
+            "Utilize datas ou timestamps explícitos."
+        )
+
+
 def _normalize_dates(
     dataframe: pd.DataFrame,
     date_column: str,
@@ -68,9 +169,17 @@ def _normalize_dates(
     if date_column not in dataframe.columns:
         raise ValueError(f"A coluna temporal '{date_column}' não foi encontrada.")
 
+    values = dataframe[date_column]
+
+    _validate_datetime_input(
+        values,
+        date_column,
+        context,
+    )
+
     try:
         dates = pd.to_datetime(
-            dataframe[date_column],
+            values,
             errors="raise",
             format="mixed",
         )
@@ -164,9 +273,18 @@ def _normalize_count_target(
     if target_column not in dataframe.columns:
         raise ValueError(f"A variável-alvo '{target_column}' não foi encontrada.")
 
+    target_values = dataframe[target_column]
+
+    if _contains_boolean_values(target_values):
+        raise ValueError(
+            f"A variável-alvo '{target_column}' de '{context}' "
+            "não pode conter valores booleanos (boolean). "
+            "Utilize contagens numéricas inteiras."
+        )
+
     try:
         target = pd.to_numeric(
-            dataframe[target_column],
+            target_values,
             errors="raise",
         ).to_numpy(dtype=float)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -193,10 +311,12 @@ def _normalize_count_target(
 
 
 def _load_statsmodels():
-    """Importa statsmodels somente quando um GLM é solicitado."""
+    """Importa somente os componentes GLM necessários sob demanda."""
 
     try:
-        import statsmodels.api as sm
+        from statsmodels.genmod.families import NegativeBinomial, Poisson
+        from statsmodels.genmod.families.links import Log
+        from statsmodels.genmod.generalized_linear_model import GLM
     except ImportError as exc:
         raise ImportError(
             "Os modelos de forecasting estatístico requerem "
@@ -204,7 +324,7 @@ def _load_statsmodels():
             "Instale o grupo ML do projeto."
         ) from exc
 
-    return sm
+    return GLM, Poisson, NegativeBinomial, Log
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +345,13 @@ def aggregate_daily_demand(
     A quantidade representa todos os pedidos registrados na plataforma,
     independentemente de terem sido entregues ou cancelados.
 
-    Dias sem pedidos são preservados com valor igual a zero, formando
-    um painel diário completo para todas as cidades observadas.
+    Dias sem pedidos são preservados com valor igual a zero, a partir
+    da primeira data observada para cada cidade. O calendário de cada
+    cidade segue até a última data disponível na tabela de pedidos.
+
+    Essa regra evita criar registros artificiais anteriores à primeira
+    observação de uma cidade, o que poderia introduzir categorias futuras
+    artificialmente no período de treinamento após uma divisão temporal.
 
     Args:
         orders: Tabela de pedidos.
@@ -303,21 +428,36 @@ def aggregate_daily_demand(
         key=str,
     )
 
-    calendar = pd.date_range(
-        start=dates.min(),
-        end=dates.max(),
-        freq="D",
-    )
+    city_first_dates = observations.groupby(
+        "city",
+        observed=True,
+        sort=True,
+    )["date"].min()
 
-    complete_index = pd.MultiIndex.from_product(
-        [city_levels, calendar],
-        names=["city", "date"],
-    )
+    calendar_end = dates.max()
 
-    complete_counts = daily_counts.reindex(
-        complete_index,
-        fill_value=0,
-    )
+    complete_city_counts = []
+
+    for city in city_levels:
+        city_calendar = pd.date_range(
+            start=city_first_dates.loc[city],
+            end=calendar_end,
+            freq="D",
+        )
+
+        city_index = pd.MultiIndex.from_product(
+            [[city], city_calendar],
+            names=["city", "date"],
+        )
+
+        city_counts = daily_counts.reindex(
+            city_index,
+            fill_value=0,
+        )
+
+        complete_city_counts.append(city_counts)
+
+    complete_counts = pd.concat(complete_city_counts)
 
     result = (
         complete_counts.rename(target_column)
@@ -387,6 +527,12 @@ def assess_count_dispersion(
         ValueError: Para contagens ou configurações inválidas.
     """
 
+    if _contains_boolean_values(actual):
+        raise ValueError(
+            "'actual' não pode conter valores booleanos (boolean). "
+            "Utilize contagens numéricas inteiras."
+        )
+
     try:
         values = np.asarray(actual, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -433,6 +579,12 @@ def assess_count_dispersion(
         dispersion_ratio = variance_to_mean
 
     else:
+        if _contains_boolean_values(expected):
+            raise ValueError(
+                "'expected' não pode conter valores booleanos (boolean). "
+                "Utilize médias numéricas positivas."
+            )
+
         try:
             expected_values = np.asarray(expected, dtype=float)
         except (TypeError, ValueError) as exc:
@@ -592,10 +744,16 @@ class _DemandDesignEncoder:
             "previsão",
         )
 
-        if (dates.dt.tz is None) != (self.training_timezone_ is None):
-            raise ValueError(
-                "Treinamento e previsão devem utilizar o mesmo padrão de fuso horário."
-            )
+        _validate_timezone_compatibility(
+            dates,
+            self.training_timezone_,
+        )
+
+        _validate_unique_city_dates(
+            cities,
+            dates,
+            "previsão",
+        )
 
         unknown_cities = set(cities.unique()) - set(self.city_levels_)
 
@@ -616,9 +774,16 @@ class _DemandDesignEncoder:
 
         annual_phase = 2.0 * np.pi * (days_of_year - 1.0) / days_in_year
 
-        trend_years = (dates - self.origin_date_).dt.total_seconds().to_numpy() / (
-            86400.0 * 365.25
-        )
+        if dates.dt.tz is None:
+            calendar_dates = dates
+            calendar_origin = self.origin_date_
+        else:
+            calendar_dates = dates.dt.tz_localize(None)
+            calendar_origin = self.origin_date_.tz_localize(None)
+
+        calendar_days = (calendar_dates - calendar_origin).dt.days.to_numpy(dtype=float)
+
+        trend_years = calendar_days / 365.25
 
         city_values = cities.to_numpy()
 
@@ -700,6 +865,22 @@ def _validate_glm_configuration(
         or tolerance <= 0
     ):
         raise ValueError("'tolerance' deve ser positivo e finito.")
+
+
+def _validate_timezone_compatibility(
+    dates: pd.Series,
+    training_timezone: Any,
+) -> None:
+    """Garante compatibilidade de fuso entre treino e previsão."""
+
+    prediction_timezone = str(dates.dt.tz) if dates.dt.tz is not None else None
+
+    expected_timezone = (
+        str(training_timezone) if training_timezone is not None else None
+    )
+
+    if prediction_timezone != expected_timezone:
+        raise ValueError("Treinamento e previsão devem utilizar o mesmo fuso horário.")
 
 
 def _validate_prediction_horizon(
@@ -789,12 +970,12 @@ class PoissonDemandRegressor:
         design = encoder.transform(dataframe)
         _validate_design_matrix(design, "treinamento Poisson")
 
-        sm = _load_statsmodels()
+        GLM, Poisson, _, Log = _load_statsmodels()
 
-        model = sm.GLM(
+        model = GLM(
             endog=target,
             exog=design,
-            family=sm.families.Poisson(link=sm.families.links.Log()),
+            family=Poisson(link=Log()),
         )
 
         results = model.fit(
@@ -841,10 +1022,24 @@ class PoissonDemandRegressor:
                 "O modelo ainda não foi ajustado. Execute fit() primeiro."
             )
 
+        _validate_dataframe(
+            dataframe,
+            (
+                self.date_column,
+                self.city_column,
+            ),
+            "previsão",
+        )
+
         dates = _normalize_dates(
             dataframe,
             self.date_column,
             "previsão",
+        )
+
+        _validate_timezone_compatibility(
+            dates,
+            self.encoder_.training_timezone_,
         )
 
         _validate_prediction_horizon(
@@ -953,14 +1148,14 @@ class NegativeBinomialDemandRegressor:
         design = encoder.transform(dataframe)
         _validate_design_matrix(design, "treinamento Negative Binomial")
 
-        sm = _load_statsmodels()
+        GLM, _, NegativeBinomial, Log = _load_statsmodels()
 
-        model = sm.GLM(
+        model = GLM(
             endog=target,
             exog=design,
-            family=sm.families.NegativeBinomial(
+            family=NegativeBinomial(
                 alpha=self.alpha,
-                link=sm.families.links.Log(),
+                link=Log(),
             ),
         )
 
@@ -1003,10 +1198,24 @@ class NegativeBinomialDemandRegressor:
                 "O modelo ainda não foi ajustado. Execute fit() primeiro."
             )
 
+        _validate_dataframe(
+            dataframe,
+            (
+                self.date_column,
+                self.city_column,
+            ),
+            "previsão",
+        )
+
         dates = _normalize_dates(
             dataframe,
             self.date_column,
             "previsão",
+        )
+
+        _validate_timezone_compatibility(
+            dates,
+            self.encoder_.training_timezone_,
         )
 
         _validate_prediction_horizon(

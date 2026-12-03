@@ -210,8 +210,12 @@ def test_metadata_supports_nested_json_parameters():
     metadata = ArtifactMetadata(**make_metadata_payload(hyperparameters=parameters))
 
     assert metadata.hyperparameters["max_depth"] == 8
-    assert metadata.hyperparameters["features"] == ["city", "items_total"]
+    assert metadata.hyperparameters["features"] == ("city", "items_total")
     assert metadata.hyperparameters["configuration"]["enabled"] is True
+
+    serialized = metadata.to_dict()
+
+    assert serialized["hyperparameters"]["features"] == ["city", "items_total"]
 
 
 def test_metadata_converts_numpy_values_to_json_compatible_values():
@@ -277,6 +281,28 @@ def test_metadata_rejects_mutation_of_top_level_mapping():
         metadata.hyperparameters["C"] = 10.0
 
 
+def test_metadata_rejects_nested_hyperparameter_mutation():
+    metadata = ArtifactMetadata(
+        **make_metadata_payload(
+            hyperparameters={
+                "configuration": {
+                    "learning_rate": 0.05,
+                },
+                "features": ["city", "items_total"],
+            }
+        )
+    )
+
+    with pytest.raises(TypeError):
+        metadata.hyperparameters["configuration"]["learning_rate"] = 0.1
+
+    with pytest.raises(TypeError):
+        metadata.hyperparameters["features"][0] = "distance_km"
+
+    with pytest.raises(AttributeError):
+        metadata.hyperparameters["features"].append("distance_km")
+
+
 def test_metadata_rejects_duplicate_features():
     with pytest.raises(ValueError, match="duplicatas"):
         ArtifactMetadata(
@@ -285,6 +311,17 @@ def test_metadata_rejects_duplicate_features():
                     "items_total",
                     "items_total",
                 ]
+            )
+        )
+
+
+def test_metadata_rejects_mapping_as_feature_names():
+    with pytest.raises(TypeError, match="feature_names"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                feature_names={
+                    "city": "city",
+                }
             )
         )
 
@@ -375,6 +412,20 @@ def test_metadata_rejects_invalid_artifact_size(invalid_size):
 def test_metadata_rejects_timestamp_without_timezone():
     with pytest.raises(ValueError, match="fuso horário"):
         ArtifactMetadata(**make_metadata_payload(created_at="2026-11-22T12:00:00"))
+
+
+@pytest.mark.parametrize(
+    "invalid_random_seed",
+    [
+        -1,
+        2**32,
+        True,
+        1.5,
+    ],
+)
+def test_metadata_rejects_invalid_random_seed(invalid_random_seed):
+    with pytest.raises(ValueError, match="random_seed"):
+        ArtifactMetadata(**make_metadata_payload(random_seed=invalid_random_seed))
 
 
 def test_metadata_rejects_non_finite_hyperparameters():
@@ -627,6 +678,42 @@ def test_store_rejects_non_serializable_hyperparameters(
         )
 
 
+def test_store_rejects_mapping_as_feature_names(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    with pytest.raises(TypeError, match="feature_names"):
+        artifact_store.save_model(
+            model,
+            **(make_save_arguments() | {"feature_names": {"city": "city"}}),
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_random_seed",
+    [
+        -1,
+        2**32,
+        True,
+        1.5,
+    ],
+)
+def test_store_rejects_invalid_random_seed(
+    artifact_store,
+    fitted_model_and_data,
+    invalid_random_seed,
+):
+    model, _, _ = fitted_model_and_data
+
+    with pytest.raises(ValueError, match="random_seed"):
+        artifact_store.save_model(
+            model,
+            **(make_save_arguments() | {"random_seed": invalid_random_seed}),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Leitura e verificação de integridade
 # ---------------------------------------------------------------------------
@@ -640,6 +727,22 @@ def test_store_loads_metadata(
     restored = store.load_metadata(metadata.experiment_id)
 
     assert restored.to_dict() == metadata.to_dict()
+
+
+def test_store_loads_metadata_when_experiment_id_has_outer_whitespace(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    metadata = artifact_store.save_model(
+        model,
+        **(make_save_arguments() | {"experiment_id": " classification-test-001 "}),
+    )
+
+    restored = artifact_store.load_metadata(" classification-test-001 ")
+
+    assert restored.experiment_id == metadata.experiment_id
 
 
 def test_store_verifies_saved_artifact(

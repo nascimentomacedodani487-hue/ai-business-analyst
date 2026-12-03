@@ -416,6 +416,94 @@ def test_holdout_rejects_null_timestamps():
         )
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1, 2, 3],
+        [1.0, 2.0, 3.0],
+        [True, False, True],
+    ],
+)
+def test_holdout_rejects_numeric_and_boolean_time_columns(values):
+    """Colunas numéricas e booleanas não representam timestamps válidos."""
+
+    dataframe = pd.DataFrame({"date": values})
+
+    with pytest.raises(
+        ValueError,
+        match="valores numéricos ou booleanos",
+    ):
+        temporal_train_test_split(
+            dataframe,
+            time_column="date",
+            train_end="1970-01-01",
+            test_start="1970-01-02",
+        )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1, 2, 3],
+        [1.0, 2.0, 3.0],
+        ["2025-01-01", 2, "2025-01-03"],
+        [True, False, True],
+    ],
+)
+def test_holdout_rejects_numeric_values_hidden_in_object_columns(values):
+    """Números em colunas object não devem ser convertidos em nanossegundos."""
+
+    dataframe = pd.DataFrame(
+        {
+            "date": pd.Series(values, dtype=object),
+        }
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="tipos de valores incompatíveis",
+    ):
+        temporal_train_test_split(
+            dataframe,
+            time_column="date",
+            train_end="2025-01-01",
+            test_start="2025-01-02",
+        )
+
+
+def test_holdout_accepts_explicit_date_strings_in_object_column():
+    """Strings de datas válidas são aceitas e preservadas nas partições."""
+
+    dataframe = pd.DataFrame(
+        {
+            "date": pd.Series(
+                [
+                    "2025-01-01",
+                    "2025-01-02",
+                    "2025-01-03",
+                ],
+                dtype=object,
+            )
+        }
+    )
+
+    split = temporal_train_test_split(
+        dataframe,
+        time_column="date",
+        train_end="2025-01-01",
+        test_start="2025-01-02",
+    )
+
+    assert split.train_size == 1
+    assert split.test_size == 2
+
+    assert split.train["date"].tolist() == ["2025-01-01"]
+    assert split.test["date"].tolist() == ["2025-01-02", "2025-01-03"]
+
+    assert split.train["date"].dtype == object
+    assert split.test["date"].dtype == object
+
+
 def test_holdout_rejects_overlapping_boundaries(daily_city_data):
     with pytest.raises(ValueError, match="train_end"):
         temporal_train_test_split(
@@ -931,5 +1019,92 @@ def test_expanding_rejects_timezone_mismatch():
             time_column="date",
             test_windows=[
                 ("2025-01-03", "2025-01-05"),
+            ],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Integridade diária entre partições
+# ---------------------------------------------------------------------------
+
+
+def test_holdout_rejects_splitting_records_from_same_day():
+    """Um corte intradiário não pode separar a mesma data entre treino e teste."""
+
+    dataframe = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2025-01-01 09:00:00",
+                    "2025-01-01 14:00:00",
+                    "2025-01-02 09:00:00",
+                ]
+            ),
+            "value": [1, 2, 3],
+        }
+    )
+
+    with pytest.raises(ValueError, match="mesma data"):
+        temporal_train_test_split(
+            dataframe,
+            time_column="timestamp",
+            train_end="2025-01-01 12:00:00",
+            test_start="2025-01-01 13:00:00",
+            test_end="2025-01-02",
+        )
+
+
+def test_temporal_split_rejects_same_day_across_partitions():
+    """O contrato público também protege partições construídas diretamente."""
+
+    train = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2025-01-01 09:00:00"]),
+            "value": [1],
+        }
+    )
+    test = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2025-01-01 14:00:00"]),
+            "value": [2],
+        }
+    )
+
+    with pytest.raises(ValueError, match="mesma data"):
+        TemporalSplit(
+            train=train,
+            test=test,
+            time_column="timestamp",
+            train_start=pd.Timestamp("2025-01-01 09:00:00"),
+            train_end=pd.Timestamp("2025-01-01 09:00:00"),
+            test_start=pd.Timestamp("2025-01-01 14:00:00"),
+            test_end=pd.Timestamp("2025-01-01 14:00:00"),
+        )
+
+
+def test_expanding_windows_reject_splitting_same_day_across_folds():
+    """Uma data não pode migrar do teste de uma janela para o treino da próxima."""
+
+    dataframe = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-12-31 09:00:00",
+                    "2025-01-01 10:00:00",
+                    "2025-01-01 14:00:00",
+                    "2025-01-02 09:00:00",
+                ]
+            ),
+            "value": [0, 1, 2, 3],
+        }
+    )
+
+    with pytest.raises(ValueError, match="mesma data"):
+        expanding_window_splits(
+            dataframe,
+            time_column="timestamp",
+            test_windows=[
+                ("2025-01-01 09:00:00", "2025-01-01 12:00:00"),
+                ("2025-01-01 13:00:00", "2025-01-01 17:00:00"),
             ],
         )

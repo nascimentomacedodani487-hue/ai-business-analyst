@@ -1,9 +1,12 @@
-
 # Product demonstration assets
 
 All visual assets in this directory must be captured from the real running application.
 
-Do not use mockups, fabricated screenshots or simulated product results. Keep the files optional until they have actually been recorded and reviewed.
+Do not use mockups, fabricated screenshots or simulated product results. Keep files optional until they have actually been recorded and reviewed.
+
+The assets documented here cover the currently implemented Business Analyst and AI Evaluation Engine interfaces.
+
+**Machine Learning note:** The experimental ML subsystem does not yet have an integrated API or frontend interface. Do not create screenshots or GIF demonstrations of ML features until those capabilities are actually integrated and available in the running application.
 
 ## Assets to capture
 
@@ -16,6 +19,8 @@ Do not use mockups, fabricated screenshots or simulated product results. Keep th
 | `evaluation-engine.png` | Screenshot | Evaluation Engine with the benchmark history list. |
 | `benchmark-details.png` | Screenshot | Detailed view of an individual benchmark report. |
 | `benchmark-comparison.png` | Screenshot | Historical comparison between two compatible benchmark reports. |
+
+All screenshots and recordings must represent features available in the current application implementation.
 
 ## How to capture
 
@@ -58,6 +63,7 @@ Guidelines:
 - Keep the relevant application context visible.
 - Avoid unnecessary browser chrome and empty space.
 - Do not expose API keys, `.env` contents, private information or local credentials.
+- Ensure all visible data and results belong to the actual application.
 
 ### 4. Record GIF demonstrations
 
@@ -104,12 +110,15 @@ Before committing the files, verify that:
 - The GIFs show actual application behavior.
 - No credentials or sensitive information are visible.
 - Text and charts are readable at the displayed size.
-- GIF playback is smooth and the file sizes are reasonable.
+- GIF playback is smooth and file sizes are reasonable.
 - Each image represents a feature that is implemented.
+- All referenced files exist in this directory.
+
+Do not include planned features or experimental functionality that is not available through the current application interface.
 
 ### 6. Include the assets in the main README
 
-Only reference images after the corresponding files exist.
+Only reference images after the corresponding files exist and have been reviewed.
 
 For example:
 
@@ -135,6 +144,14 @@ For the animated demonstrations:
 
 Do not uncomment or add image references to the main README before the actual files have been recorded and checked.
 
+### 7. Keep the evidence aligned with implementation
+
+All demonstrations must represent the current application implementation.
+
+The main business analysis and Evaluation Engine workflows can be documented because they are available in the current application.
+
+Machine Learning remains an independent experimental subsystem. Its future demonstrations must wait until the corresponding API and frontend capabilities have been implemented, tested and reviewed.
+
 ---
 
-**Reminder:** All demonstrations must represent the current application implementation. Do not present planned features as completed functionality.
+**Reminder:** All demonstrations must represent real application behavior. Do not present planned features as completed functionality.

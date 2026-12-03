@@ -1,8 +1,10 @@
 """Catálogo e construção de modelos de classificação para experimentos de ML.
 
-Modelos principais:
+Modelos de referência:
 - DummyClassifier: baseline da classe majoritária.
 - LogisticRegression: referência linear interpretável.
+
+Modelos core:
 - RandomForestClassifier: ensemble baseado em árvores.
 - HistGradientBoostingClassifier: boosting eficiente por histogramas.
 
@@ -23,7 +25,8 @@ pertencem aos componentes responsáveis por experimentos.
 
 Os estimadores não recebem automaticamente pesos de classe.
 Quando aplicável, class_weight pode ser configurado em model_params.
-Modelos sem suporte nativo podem receber sample_weight durante fit().
+Estimadores que oferecem suporte podem receber sample_weight durante fit().
+Essa compatibilidade deve ser verificada individualmente.
 """
 
 from __future__ import annotations
@@ -185,9 +188,14 @@ CLASSIFICATION_MODEL_CATALOG: tuple[ClassificationModelSpec, ...] = (
 )
 
 
+# A primeira comparação utiliza somente as referências necessárias.
 DEFAULT_CLASSIFICATION_MODELS: tuple[str, ...] = (
     "dummy_classifier",
     "logistic_regression",
+)
+
+# Modelos adicionais que exigem justificativa experimental antes da inclusão.
+CORE_CLASSIFICATION_MODELS: tuple[str, ...] = (
     "random_forest",
     "hist_gradient_boosting",
 )
@@ -224,12 +232,14 @@ def _validate_factory_arguments(
 
     normalized_name = name.strip()
 
-    if random_state is not None and (
-        isinstance(random_state, bool)
-        or not isinstance(random_state, int)
-        or random_state < 0
-    ):
-        raise ValueError("'random_state' deve ser um inteiro não negativo ou None.")
+    if random_state is not None:
+        if isinstance(random_state, bool) or not isinstance(random_state, int):
+            raise ValueError("'random_state' deve ser um inteiro ou None.")
+
+        if not 0 <= random_state < 2**32:
+            raise ValueError(
+                "'random_state' deve estar entre 0 e 4294967295 ou ser None."
+            )
 
     if isinstance(n_jobs, bool) or not isinstance(n_jobs, int):
         raise TypeError("'n_jobs' deve ser um inteiro.")
@@ -496,13 +506,17 @@ def create_classification_model_suite(
     *,
     random_state: int | None = 42,
     n_jobs: int = -1,
+    include_core: bool = False,
     include_advanced: bool = False,
     include_experimental: bool = False,
 ) -> dict[str, Any]:
     """Cria um conjunto de modelos de classificação para comparação.
 
-    Por padrão, retorna os modelos principais que dependem apenas
-    do scikit-learn.
+    Por padrão, retorna somente as referências iniciais:
+    DummyClassifier e LogisticRegression.
+
+    Os modelos Random Forest e HistGradientBoosting são adicionados
+    quando include_core=True.
 
     Os modelos CatBoost, LightGBM e XGBoost são adicionados quando
     include_advanced=True. Eles dependem de bibliotecas opcionais.
@@ -510,17 +524,42 @@ def create_classification_model_suite(
     Decision Tree, KNN, SVC e Gradient Boosting tradicional são
     adicionados quando include_experimental=True.
 
+    Args:
+        random_state: Semente utilizada pelos modelos estocásticos.
+        n_jobs: Quantidade de processos ou threads.
+        include_core: Adiciona Random Forest e HistGradientBoosting
+            para comparações justificadas.
+        include_advanced: Adiciona os boosters que dependem de pacotes opcionais.
+        include_experimental: Adiciona os modelos experimentais.
+
     Returns:
         Dicionário com o nome de cada modelo e seu estimador independente.
+
+    Raises:
+        TypeError: Se algum indicador de inclusão não for booleano.
+        ValueError: Se os parâmetros comuns da fábrica forem inválidos.
+        ImportError: Se um booster avançado depender de pacote não instalado.
 
     Notes:
         Os modelos são construídos sem ponderação automática de classes.
         Para comparar uma configuração balanceada, utilize model_params
-        na fábrica individual ou sample_weight durante fit(), conforme
-        o estimador utilizado.
+        na fábrica individual ou sample_weight durante fit(), quando
+        houver suporte no estimador.
     """
 
+    if not isinstance(include_core, bool):
+        raise TypeError("'include_core' deve ser booleano.")
+
+    if not isinstance(include_advanced, bool):
+        raise TypeError("'include_advanced' deve ser booleano.")
+
+    if not isinstance(include_experimental, bool):
+        raise TypeError("'include_experimental' deve ser booleano.")
+
     model_names = list(DEFAULT_CLASSIFICATION_MODELS)
+
+    if include_core:
+        model_names.extend(CORE_CLASSIFICATION_MODELS)
 
     if include_advanced:
         model_names.extend(ADVANCED_CLASSIFICATION_MODELS)
@@ -583,6 +622,7 @@ def get_classification_model_catalog(
 __all__ = [
     "ADVANCED_CLASSIFICATION_MODELS",
     "CLASSIFICATION_MODEL_CATALOG",
+    "CORE_CLASSIFICATION_MODELS",
     "DEFAULT_CLASSIFICATION_MODELS",
     "EXPERIMENTAL_CLASSIFICATION_MODELS",
     "ClassificationModelSpec",

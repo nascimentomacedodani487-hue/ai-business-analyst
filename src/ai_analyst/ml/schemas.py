@@ -9,11 +9,12 @@ Este módulo não depende de scikit-learn ou statsmodels.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import isfinite
 from typing import Any
+
+from .serialization import freeze_json_value, json_safe
 
 
 class MLTaskType(StrEnum):
@@ -39,7 +40,14 @@ class PredictionMoment(StrEnum):
 
 
 class FeatureAvailabilityMode(StrEnum):
-    """Natureza da disponibilidade de uma feature."""
+    """Natureza da disponibilidade de uma feature.
+
+    OPERATIONAL: informação disponível operacionalmente no instante definido.
+    CONDITIONAL: informação cuja disponibilidade depende de uma condição
+        operacional que deve ser verificada durante a construção da feature.
+    RETROSPECTIVE: informação disponível exclusivamente para análises
+        retrospectivas, não para previsões operacionais.
+    """
 
     OPERATIONAL = "operational"
     CONDITIONAL = "conditional"
@@ -103,6 +111,37 @@ def _coerce_enum(
         ) from exc
 
 
+def _normalize_mapping_keys(
+    value: Mapping[str, Any],
+    field_name: str,
+) -> dict[str, Any]:
+    """Normaliza as chaves externas de um mapeamento textual.
+
+    Remove espaços nas extremidades e rejeita chaves vazias ou duplicadas
+    após a normalização.
+    """
+
+    normalized: dict[str, Any] = {}
+
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"Todas as chaves de '{field_name}' devem ser textos não vazios."
+            )
+
+        normalized_key = key.strip()
+
+        if normalized_key in normalized:
+            raise ValueError(
+                f"'{field_name}' contém chaves duplicadas após normalização: "
+                f"'{normalized_key}'."
+            )
+
+        normalized[normalized_key] = item
+
+    return normalized
+
+
 @dataclass(frozen=True, slots=True)
 class FeatureDefinition:
     """Metadados e contrato temporal de uma feature.
@@ -163,6 +202,10 @@ def validate_feature_availability(
     Features retrospectivas exigem autorização explícita. Essa autorização
     identifica um experimento retrospectivo e não transforma a feature em
     informação operacional.
+
+    Para features condicionais, esta função valida somente o limite temporal.
+    A condição operacional específica deve ser verificada durante a construção
+    ou seleção da feature.
     """
 
     moment = _coerce_enum(
@@ -315,20 +358,20 @@ class MLExperimentConfig:
         if not isinstance(self.hyperparameters, Mapping):
             raise TypeError("'hyperparameters' deve ser um mapeamento.")
 
-        normalized_hyperparameters = deepcopy(dict(self.hyperparameters))
+        normalized_hyperparameters = _normalize_mapping_keys(
+            self.hyperparameters,
+            "hyperparameters",
+        )
 
-        if any(
-            not isinstance(key, str) or not key.strip()
-            for key in normalized_hyperparameters
-        ):
-            raise ValueError(
-                "Todas as chaves de 'hyperparameters' devem ser textos não vazios."
-            )
+        safe_hyperparameters = json_safe(
+            normalized_hyperparameters,
+            "hyperparameters",
+        )
 
         object.__setattr__(
             self,
             "hyperparameters",
-            normalized_hyperparameters,
+            freeze_json_value(safe_hyperparameters),
         )
 
 
@@ -375,6 +418,12 @@ class MLExperimentResult:
         for metric_name, metric_value in self.metrics.items():
             normalized_name = _required_text(metric_name, "metric_name")
 
+            if normalized_name in normalized_metrics:
+                raise ValueError(
+                    "'metrics' contém nomes duplicados após normalização: "
+                    f"'{normalized_name}'."
+                )
+
             if metric_value is None:
                 normalized_metrics[normalized_name] = None
                 continue
@@ -394,7 +443,11 @@ class MLExperimentResult:
 
             normalized_metrics[normalized_name] = normalized_value
 
-        object.__setattr__(self, "metrics", normalized_metrics)
+        object.__setattr__(
+            self,
+            "metrics",
+            freeze_json_value(normalized_metrics),
+        )
 
 
 __all__ = [

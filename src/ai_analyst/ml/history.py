@@ -11,8 +11,8 @@ O histórico utiliza um banco SQLite independente do DuckDB original.
 
 Estados permitidos:
 PENDING -> RUNNING -> COMPLETED
-                   -> FAILED
-                   -> CANCELLED
+                     -> FAILED
+                     -> CANCELLED
 
 Este módulo não realiza treinamento, avaliação ou persistência de modelos.
 """
@@ -21,11 +21,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Iterator
@@ -39,6 +38,7 @@ from .schemas import (
     MLExperimentResult,
     MLTaskType,
 )
+from .serialization import json_safe
 
 DEFAULT_HISTORY_PATH = Path("data") / "ml" / "history.sqlite3"
 
@@ -47,6 +47,28 @@ HISTORY_SCHEMA_VERSION = 1
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+_HISTORY_TABLE_COLUMNS = frozenset(
+    {
+        "experiment_id",
+        "name",
+        "task_type",
+        "dataset_name",
+        "dataset_fingerprint",
+        "target",
+        "prediction_moment",
+        "algorithm",
+        "config_json",
+        "status",
+        "metrics_json",
+        "artifact_path",
+        "error_message",
+        "created_at",
+        "updated_at",
+        "started_at",
+        "finished_at",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -84,58 +106,9 @@ class HistoryIntegrityError(HistoryError):
 
 
 def _json_safe(value: Any, field_name: str = "value") -> Any:
-    """Converte estruturas compatíveis com JSON de forma recursiva."""
+    """Preserva a interface interna e delega a normalização compartilhada."""
 
-    if value is None or isinstance(value, (str, bool)):
-        return value
-
-    if isinstance(value, np.generic):
-        return _json_safe(value.item(), field_name)
-
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist(), field_name)
-
-    if isinstance(value, int):
-        return value
-
-    if isinstance(value, float):
-        if not np.isfinite(value):
-            raise ValueError(f"'{field_name}' contém um valor numérico não finito.")
-
-        return value
-
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            raise ValueError(f"'{field_name}' contém um valor Decimal não finito.")
-
-        return str(value)
-
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-
-    if isinstance(value, Path):
-        return str(value)
-
-    if isinstance(value, Mapping):
-        normalized: dict[str, Any] = {}
-
-        for key, item in value.items():
-            if not isinstance(key, str) or not key.strip():
-                raise ValueError(f"'{field_name}' contém uma chave inválida.")
-
-            normalized[key] = _json_safe(
-                item,
-                f"{field_name}.{key}",
-            )
-
-        return normalized
-
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return [_json_safe(item, f"{field_name}[]") for item in value]
-
-    raise TypeError(
-        f"'{field_name}' contém um tipo incompatível com JSON: {type(value).__name__}."
-    )
+    return json_safe(value, field_name)
 
 
 def _encode_json(value: Any, field_name: str) -> str:
@@ -152,12 +125,41 @@ def _encode_json(value: Any, field_name: str) -> str:
     )
 
 
+def _reject_json_constant(value: str) -> Any:
+    """Rejeita constantes não permitidas pelo padrão JSON."""
+
+    raise ValueError(f"Constante JSON não permitida: {value}.")
+
+
+def _reject_duplicate_json_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita objetos JSON que contenham chaves duplicadas."""
+
+    result: dict[str, Any] = {}
+
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada: {key!r}.")
+
+        result[key] = value
+
+    return result
+
+
 def _decode_json(value: str, field_name: str) -> Any:
     """Decodifica JSON persistido e converte erros em falhas de integridade."""
 
     try:
-        return json.loads(value)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        decoded = json.loads(
+            value,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+
+        return _json_safe(decoded, field_name)
+
+    except (TypeError, ValueError, RecursionError) as exc:
         raise HistoryIntegrityError(
             f"O campo '{field_name}' contém JSON inválido."
         ) from exc
@@ -240,12 +242,25 @@ def _config_from_dict(data: Mapping[str, Any]) -> MLExperimentConfig:
             "A configuração persistida possui features inválidas."
         )
 
+    expected_feature_fields = {
+        "name",
+        "source",
+        "available_at",
+        "availability_mode",
+        "description",
+    }
+
     features: list[FeatureDefinition] = []
 
     for item in data["features"]:
         if not isinstance(item, Mapping):
             raise HistoryIntegrityError(
                 "Uma definição de feature persistida é inválida."
+            )
+
+        if set(item) != expected_feature_fields:
+            raise HistoryIntegrityError(
+                "Uma definição de feature possui campos incompatíveis."
             )
 
         try:
@@ -315,10 +330,51 @@ def _normalize_timestamp(
             f"'{field_name}' deve representar um timestamp ISO válido."
         ) from exc
 
-    if timestamp.tzinfo is None:
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise ValueError(f"'{field_name}' deve possuir informação de fuso horário.")
 
     return timestamp.isoformat()
+
+
+def _validate_persisted_lifecycle(
+    status: str,
+    started_at: str | None,
+    finished_at: str | None,
+) -> None:
+    """Valida a compatibilidade entre estado e timestamps persistidos."""
+
+    try:
+        normalized_status = ExperimentStatus(status)
+    except (TypeError, ValueError) as exc:
+        raise HistoryIntegrityError(
+            "O registro persistido possui um estado inválido."
+        ) from exc
+
+    if normalized_status is ExperimentStatus.PENDING:
+        if started_at is not None or finished_at is not None:
+            raise HistoryIntegrityError(
+                "Um experimento PENDING não pode possuir timestamps de execução."
+            )
+
+        return
+
+    if normalized_status is ExperimentStatus.RUNNING:
+        if started_at is None:
+            raise HistoryIntegrityError(
+                "Um experimento RUNNING precisa possuir started_at."
+            )
+
+        if finished_at is not None:
+            raise HistoryIntegrityError(
+                "Um experimento RUNNING não pode possuir finished_at."
+            )
+
+        return
+
+    if started_at is None or finished_at is None:
+        raise HistoryIntegrityError(
+            "Um experimento em estado final precisa possuir started_at e finished_at."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +413,7 @@ class ExperimentHistoryRecord:
         )
 
         object.__setattr__(self, "status", status)
+
         object.__setattr__(
             self,
             "metrics",
@@ -534,21 +591,62 @@ class ExperimentHistoryStore:
             timeout=self._timeout,
         )
 
-        connection.row_factory = sqlite3.Row
-
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute(f"PRAGMA busy_timeout = {int(self._timeout * 1000)}")
-
         try:
+            connection.row_factory = sqlite3.Row
+
+            connection.execute("PRAGMA foreign_keys = ON")
+
+            busy_timeout_ms = max(
+                1,
+                int(round(self._timeout * 1000)),
+            )
+
+            connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+
             yield connection
             connection.commit()
 
         except Exception:
-            connection.rollback()
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                pass
+
             raise
 
         finally:
             connection.close()
+
+    def _validate_existing_schema(
+        self,
+        connection: sqlite3.Connection,
+    ) -> None:
+        """Verifica se a tabela existente corresponde ao schema esperado."""
+
+        table = connection.execute(
+            """
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'experiments'
+            """
+        ).fetchone()
+
+        if table is None:
+            raise HistorySchemaError(
+                "O banco declara o schema atual, mas a tabela 'experiments' não existe."
+            )
+
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(experiments)").fetchall()
+        }
+
+        if columns != _HISTORY_TABLE_COLUMNS:
+            raise HistorySchemaError(
+                "A estrutura da tabela 'experiments' é incompatível "
+                "com a versão atual do histórico."
+            )
 
     def _initialize(self) -> None:
         """Cria o banco e valida sua versão de schema."""
@@ -560,8 +658,6 @@ class ExperimentHistoryStore:
 
         try:
             with self._connection() as connection:
-                connection.execute("PRAGMA journal_mode = WAL")
-
                 current_version = connection.execute("PRAGMA user_version").fetchone()[
                     0
                 ]
@@ -571,6 +667,36 @@ class ExperimentHistoryStore:
                         "O banco de histórico utiliza uma versão de schema "
                         f"mais recente: {current_version}."
                     )
+
+                if current_version < 0 or current_version not in {
+                    0,
+                    HISTORY_SCHEMA_VERSION,
+                }:
+                    raise HistorySchemaError(
+                        "O banco de histórico utiliza uma versão de schema "
+                        f"não suportada: {current_version}."
+                    )
+
+                if current_version == 0:
+                    existing_table = connection.execute(
+                        """
+                        SELECT 1
+                        FROM sqlite_master
+                        WHERE type = 'table'
+                          AND name = 'experiments'
+                        """
+                    ).fetchone()
+
+                    if existing_table is not None:
+                        raise HistorySchemaError(
+                            "O banco contém uma tabela 'experiments' "
+                            "sem uma versão de schema reconhecida."
+                        )
+
+                else:
+                    self._validate_existing_schema(connection)
+
+                connection.execute("PRAGMA journal_mode = WAL")
 
                 connection.execute(
                     """
@@ -671,6 +797,31 @@ class ExperimentHistoryStore:
                 "ao identificador do registro SQLite."
             )
 
+        # As colunas redundantes permitem filtros SQL eficientes.
+        # Elas precisam permanecer sincronizadas com config_json.
+        duplicated_columns = {
+            "name": config.name,
+            "task_type": config.task_type.value,
+            "dataset_name": config.dataset_name,
+            "dataset_fingerprint": config.dataset_fingerprint,
+            "target": config.target,
+            "prediction_moment": config.prediction_moment.value,
+            "algorithm": config.algorithm,
+        }
+
+        for column_name, expected_value in duplicated_columns.items():
+            if row[column_name] != expected_value:
+                raise HistoryIntegrityError(
+                    f"A coluna '{column_name}' não corresponde "
+                    "à configuração persistida."
+                )
+
+        _validate_persisted_lifecycle(
+            row["status"],
+            row["started_at"],
+            row["finished_at"],
+        )
+
         try:
             return ExperimentHistoryRecord(
                 config=config,
@@ -754,8 +905,21 @@ class ExperimentHistoryStore:
                 )
 
         except sqlite3.IntegrityError as exc:
-            raise ExperimentAlreadyExistsError(
-                f"O experimento '{config.experiment_id}' já existe."
+            error_name = getattr(exc, "sqlite_errorname", None)
+
+            is_duplicate_identifier = (
+                error_name == "SQLITE_CONSTRAINT_PRIMARYKEY"
+                or str(exc) == "UNIQUE constraint failed: experiments.experiment_id"
+            )
+
+            if is_duplicate_identifier:
+                raise ExperimentAlreadyExistsError(
+                    f"O experimento '{config.experiment_id}' já existe."
+                ) from exc
+
+            raise HistoryError(
+                "O registro do experimento violou uma restrição "
+                "de integridade do banco."
             ) from exc
 
         except sqlite3.Error as exc:

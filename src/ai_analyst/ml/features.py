@@ -1,15 +1,15 @@
 """Engenharia de atributos para os experimentos de delivery.
 
-Este módulo transforma as tabelas relacionais do dataset em uma matriz
+Este módulo transforma as tabelas relacionais do dataset em matrizes
 de atributos, respeitando o instante em que cada informação estaria
 disponível em um cenário de previsão.
 
 Responsabilidades:
-- Definir o catálogo de features do dataset de delivery.
+- Definir os catálogos de features do dataset de delivery.
 - Selecionar features compatíveis com o instante de previsão.
 - Combinar as tabelas relacionais por suas chaves.
 - Derivar atributos temporais e tempo de cadastro do cliente.
-- Excluir identificadores e variáveis de resultado da matriz preditora.
+- Excluir identificadores e variáveis de resultado das matrizes preditoras.
 
 Não realiza treinamento, imputação, codificação de categorias ou acesso
 direto ao banco de dados.
@@ -17,6 +17,9 @@ direto ao banco de dados.
 
 from __future__ import annotations
 
+from datetime import date, datetime
+
+import numpy as np
 import pandas as pd
 
 from .schemas import (
@@ -37,9 +40,12 @@ _MOMENT_ORDER: dict[PredictionMoment, int] = {
 _ROW_POSITION_COLUMN = "__ml_feature_row_position__"
 _MERGE_INDICATOR_COLUMN = "__ml_feature_merge_status__"
 
+# O horário é conhecido no momento da criação do pedido.
+PREPARATION_PEAK_HOURS: tuple[int, ...] = (12, 13, 19, 20)
+
 
 # ---------------------------------------------------------------------------
-# Catálogo de features
+# Catálogo de features de delivery
 # ---------------------------------------------------------------------------
 
 
@@ -145,6 +151,30 @@ _DELIVERY_FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
             "Indicador de chuva realizada no dia; "
             "disponível apenas em análises retrospectivas."
         ),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Catálogo específico de features para previsão do tempo de preparo
+# ---------------------------------------------------------------------------
+
+
+_PREPARATION_FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        name="restaurant_category",
+        source="restaurants.category",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=(
+            "Categoria do restaurante associada ao pedido, "
+            "disponível no momento de sua criação."
+        ),
+    ),
+    FeatureDefinition(
+        name="is_peak",
+        source="orders.order_ts",
+        available_at=PredictionMoment.ORDER_CREATED,
+        description=("Indica se o pedido foi criado às 12h, 13h, 19h ou 20h."),
     ),
 )
 
@@ -305,6 +335,60 @@ def _merge_dimension(
     return merged.drop(columns=_MERGE_INDICATOR_COLUMN)
 
 
+def _validate_datetime_input(
+    values: pd.Series,
+    column: str,
+    table_name: str,
+) -> None:
+    """Rejeita números e tipos incompatíveis antes da conversão para datetime.
+
+    O pandas pode interpretar valores inteiros ou floats como nanossegundos
+    desde a época Unix. Para colunas de datas, esse comportamento é
+    ambíguo e poderia transformar números em timestamps de 1970.
+
+    Strings explícitas, objetos date/datetime e valores numpy.datetime64
+    são aceitos. Valores ausentes são tratados posteriormente pela
+    validação do resultado convertido.
+    """
+
+    if pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(
+        values.dtype
+    ):
+        raise ValueError(
+            f"A coluna '{table_name}.{column}' não pode conter valores "
+            "numéricos ou booleanos. Utilize datas ou timestamps explícitos."
+        )
+
+    if (
+        pd.api.types.is_object_dtype(values.dtype)
+        or pd.api.types.is_string_dtype(values.dtype)
+        or isinstance(values.dtype, pd.CategoricalDtype)
+    ):
+        allowed_types = (
+            str,
+            date,
+            datetime,
+            pd.Timestamp,
+            np.datetime64,
+        )
+
+        invalid_values = [
+            value
+            for value in values.dropna().tolist()
+            if not isinstance(value, allowed_types)
+        ]
+
+        if invalid_values:
+            observed_types = ", ".join(
+                sorted({type(value).__name__ for value in invalid_values})
+            )
+            raise ValueError(
+                f"A coluna '{table_name}.{column}' contém valores "
+                f"que não representam datas explícitas: {observed_types}. "
+                "Utilize strings de data ou objetos date/datetime."
+            )
+
+
 def _parse_datetime_column(
     dataframe: pd.DataFrame,
     column: str,
@@ -312,13 +396,21 @@ def _parse_datetime_column(
 ) -> pd.Series:
     """Converte uma coluna para datetime sem inferência ambígua de formato."""
 
+    values = dataframe[column]
+
+    _validate_datetime_input(
+        values,
+        column,
+        table_name,
+    )
+
     try:
         parsed = pd.to_datetime(
-            dataframe[column],
+            values,
             format="mixed",
             errors="raise",
         )
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(
             f"A coluna '{table_name}.{column}' contém datas inválidas."
         ) from exc
@@ -388,8 +480,27 @@ def get_delivery_feature_definitions(
     return available_features
 
 
+def get_preparation_feature_definitions() -> tuple[FeatureDefinition, ...]:
+    """Retorna as features disponíveis para previsão no momento de criação.
+
+    O catálogo é específico para o target prep_minutes e inclui somente:
+    - restaurant_category;
+    - is_peak.
+
+    Todas as features são operacionalmente disponíveis em ORDER_CREATED.
+    """
+
+    validate_feature_availability(
+        _PREPARATION_FEATURE_CATALOG,
+        PredictionMoment.ORDER_CREATED,
+        allow_retrospective_features=False,
+    )
+
+    return _PREPARATION_FEATURE_CATALOG
+
+
 # ---------------------------------------------------------------------------
-# Construção dos atributos
+# Construção dos atributos para previsão de delivery
 # ---------------------------------------------------------------------------
 
 
@@ -582,7 +693,129 @@ def build_delivery_feature_frame(
     return features
 
 
+# ---------------------------------------------------------------------------
+# Construção dos atributos para previsão do tempo de preparo
+# ---------------------------------------------------------------------------
+
+
+def build_preparation_feature_frame(
+    orders: pd.DataFrame,
+    restaurants: pd.DataFrame,
+) -> pd.DataFrame:
+    """Constrói as features para previsão de preparo em ORDER_CREATED.
+
+    A matriz retornada contém exclusivamente:
+    - restaurant_category: categoria obtida da dimensão de restaurantes;
+    - is_peak: indicador derivado da hora de orders.order_ts.
+
+    O construtor exige somente order_id, order_ts e restaurant_id na
+    tabela de pedidos. Não depende de status, prep_minutes, clientes,
+    entregadores, distância ou informações posteriores à criação.
+
+    O horário de pico é definido por PREPARATION_PEAK_HOURS.
+
+    A matriz:
+    - preserva a ordem original dos pedidos;
+    - utiliza order_id como índice, sem expô-lo como feature;
+    - não inclui a variável-alvo prep_minutes;
+    - não inclui status ou outros campos de resultado;
+    - não modifica as tabelas recebidas.
+
+    Args:
+        orders: DataFrame de pedidos com order_id, order_ts e restaurant_id.
+        restaurants: Dimensão de restaurantes com restaurant_id e category.
+
+    Returns:
+        DataFrame com restaurant_category e is_peak, indexado por order_id.
+
+    Raises:
+        TypeError: Se alguma tabela não for um pandas.DataFrame.
+        ValueError: Se houver tabelas vazias, colunas ausentes ou duplicadas,
+            identificadores inválidos, timestamps inválidos ou restaurantes
+            sem correspondência.
+    """
+
+    feature_definitions = get_preparation_feature_definitions()
+
+    if not isinstance(orders, pd.DataFrame):
+        raise TypeError("'orders' deve ser um pandas.DataFrame.")
+
+    if orders.empty:
+        raise ValueError("'orders' não pode estar vazia.")
+
+    if _ROW_POSITION_COLUMN in orders.columns:
+        raise ValueError(
+            f"A tabela de pedidos contém a coluna interna reservada "
+            f"'{_ROW_POSITION_COLUMN}'."
+        )
+
+    required_order_columns = {
+        "order_id",
+        "order_ts",
+        "restaurant_id",
+    }
+
+    _require_dataframe(
+        orders,
+        "orders",
+        required_order_columns,
+    )
+    _validate_unique_key(orders, "order_id", "orders")
+
+    if _MERGE_INDICATOR_COLUMN in orders.columns:
+        raise ValueError(
+            f"A tabela de pedidos contém a coluna reservada "
+            f"'{_MERGE_INDICATOR_COLUMN}'."
+        )
+
+    working = orders.copy()
+    working[_ROW_POSITION_COLUMN] = range(len(working))
+
+    working["order_ts"] = _parse_datetime_column(
+        working,
+        "order_ts",
+        "orders",
+    )
+
+    # Somente a categoria é obtida da dimensão de restaurantes.
+    working = _merge_dimension(
+        working,
+        restaurants,
+        table_name="restaurants",
+        key="restaurant_id",
+        attributes=("category",),
+        attribute_aliases={
+            "category": "restaurant_category",
+        },
+    )
+
+    # Feature operacional derivada exclusivamente do timestamp de criação.
+    working["is_peak"] = (
+        working["order_ts"].dt.hour.isin(PREPARATION_PEAK_HOURS).astype("int8")
+    )
+
+    selected_columns = [feature.name for feature in feature_definitions]
+    features = working.loc[:, selected_columns].copy()
+
+    # Restaura explicitamente a ordem original após o relacionamento.
+    features[_ROW_POSITION_COLUMN] = working[_ROW_POSITION_COLUMN].to_numpy()
+    features = features.sort_values(
+        _ROW_POSITION_COLUMN,
+        kind="stable",
+    ).drop(columns=_ROW_POSITION_COLUMN)
+
+    features.index = pd.Index(
+        orders["order_id"].to_numpy(copy=True),
+        name="order_id",
+    )
+
+    return features
+
+
 __all__ = [
+    "PREPARATION_PEAK_HOURS",
     "build_delivery_feature_frame",
+    "build_preparation_feature_frame",
     "get_delivery_feature_definitions",
+    "get_preparation_feature_definitions",
 ]

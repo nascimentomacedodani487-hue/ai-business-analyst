@@ -2,6 +2,7 @@
 
 import builtins
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -22,6 +23,7 @@ from sklearn.tree import DecisionTreeClassifier
 from ai_analyst.ml.classification import (
     ADVANCED_CLASSIFICATION_MODELS,
     CLASSIFICATION_MODEL_CATALOG,
+    CORE_CLASSIFICATION_MODELS,
     DEFAULT_CLASSIFICATION_MODELS,
     EXPERIMENTAL_CLASSIFICATION_MODELS,
     ClassificationModelSpec,
@@ -34,6 +36,12 @@ ADVANCED_DEPENDENCIES = {
     "catboost": "catboost",
     "lightgbm": "lightgbm",
     "xgboost": "xgboost",
+}
+
+OPTIONAL_CLASSIFIER_IMPORTS = {
+    "catboost": "CatBoostClassifier",
+    "lightgbm": "LGBMClassifier",
+    "xgboost": "XGBClassifier",
 }
 
 
@@ -65,6 +73,61 @@ def make_classification_data(
     )
 
     return dataframe, target
+
+
+def _install_optional_classifier_stubs(monkeypatch):
+    """Instala construtores simulados para os boosters opcionais.
+
+    Permite testar a configuração da fábrica sem instalar as três
+    dependências externas no ambiente de desenvolvimento.
+    """
+
+    original_import = builtins.__import__
+
+    stub_classes = {}
+    stub_modules = {}
+
+    for package_name, class_name in OPTIONAL_CLASSIFIER_IMPORTS.items():
+
+        def capture_parameters(self, **parameters):
+            self.parameters = parameters
+
+        stub_class = type(
+            class_name,
+            (),
+            {
+                "__init__": capture_parameters,
+            },
+        )
+
+        stub_classes[package_name] = stub_class
+        stub_modules[package_name] = SimpleNamespace(**{class_name: stub_class})
+
+    def import_with_stubs(
+        name,
+        globals=None,
+        locals=None,
+        fromlist=(),
+        level=0,
+    ):
+        if name in stub_modules:
+            return stub_modules[name]
+
+        return original_import(
+            name,
+            globals,
+            locals,
+            fromlist,
+            level,
+        )
+
+    monkeypatch.setattr(
+        builtins,
+        "__import__",
+        import_with_stubs,
+    )
+
+    return stub_classes
 
 
 @pytest.fixture(scope="module")
@@ -142,6 +205,12 @@ def test_catalog_contains_expected_default_models():
     names = {specification.name for specification in CLASSIFICATION_MODEL_CATALOG}
 
     assert set(DEFAULT_CLASSIFICATION_MODELS).issubset(names)
+
+
+def test_catalog_contains_core_models():
+    names = {specification.name for specification in CLASSIFICATION_MODEL_CATALOG}
+
+    assert set(CORE_CLASSIFICATION_MODELS).issubset(names)
 
 
 def test_catalog_contains_advanced_models():
@@ -607,6 +676,89 @@ def test_models_support_class_weight_balanced():
 
 
 # ---------------------------------------------------------------------------
+# Pesos de amostra e classes desbalanceadas
+# ---------------------------------------------------------------------------
+
+
+def test_hist_gradient_boosting_supports_class_weight_and_sample_weight(
+    classification_train_test,
+):
+    X_train, X_test, y_train, _ = classification_train_test
+
+    sample_weight = np.where(
+        y_train.to_numpy() == 1,
+        2.0,
+        1.0,
+    )
+
+    model = create_classification_model(
+        "hist_gradient_boosting",
+        model_params={
+            "max_iter": 30,
+            "min_samples_leaf": 10,
+            "class_weight": "balanced",
+        },
+    )
+
+    model.fit(
+        X_train,
+        y_train,
+        sample_weight=sample_weight,
+    )
+
+    predictions = model.predict(X_test)
+
+    assert model.class_weight == "balanced"
+    assert len(predictions) == len(X_test)
+    assert set(np.unique(predictions)).issubset({0, 1})
+
+
+def test_svc_pipeline_routes_sample_weight_to_estimator(
+    classification_train_test,
+):
+    X_train, X_test, y_train, _ = classification_train_test
+
+    sample_weight = np.where(
+        y_train.to_numpy() == 1,
+        2.0,
+        1.0,
+    )
+
+    model = create_classification_model("svc")
+
+    model.fit(
+        X_train,
+        y_train,
+        estimator__sample_weight=sample_weight,
+    )
+
+    scores = model.decision_function(X_test)
+
+    assert len(scores) == len(X_test)
+    assert np.isfinite(scores).all()
+
+
+def test_knn_pipeline_does_not_accept_sample_weight(
+    classification_train_test,
+):
+    X_train, _, y_train, _ = classification_train_test
+
+    sample_weight = np.ones(
+        len(y_train),
+        dtype=float,
+    )
+
+    model = create_classification_model("knn")
+
+    with pytest.raises(TypeError, match="sample_weight"):
+        model.fit(
+            X_train,
+            y_train,
+            estimator__sample_weight=sample_weight,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Fábrica de conjuntos
 # ---------------------------------------------------------------------------
 
@@ -615,7 +767,8 @@ def test_default_model_suite_contains_expected_models():
     suite = create_classification_model_suite(n_jobs=1)
 
     assert tuple(suite) == DEFAULT_CLASSIFICATION_MODELS
-    assert len(suite) == 4
+    assert len(suite) == 2
+    assert not set(CORE_CLASSIFICATION_MODELS).intersection(suite)
 
 
 def test_default_model_suite_creates_independent_instances():
@@ -624,6 +777,20 @@ def test_default_model_suite_creates_independent_instances():
 
     for name in DEFAULT_CLASSIFICATION_MODELS:
         assert first_suite[name] is not second_suite[name]
+
+
+def test_core_models_can_be_added_to_suite():
+    suite = create_classification_model_suite(
+        n_jobs=1,
+        include_core=True,
+    )
+
+    expected_names = DEFAULT_CLASSIFICATION_MODELS + CORE_CLASSIFICATION_MODELS
+
+    assert tuple(suite) == expected_names
+    assert len(suite) == 4
+    assert not set(ADVANCED_CLASSIFICATION_MODELS).intersection(suite)
+    assert not set(EXPERIMENTAL_CLASSIFICATION_MODELS).intersection(suite)
 
 
 def test_experimental_models_can_be_added_to_suite():
@@ -635,7 +802,8 @@ def test_experimental_models_can_be_added_to_suite():
     expected_names = DEFAULT_CLASSIFICATION_MODELS + EXPERIMENTAL_CLASSIFICATION_MODELS
 
     assert tuple(suite) == expected_names
-    assert len(suite) == 8
+    assert len(suite) == 6
+    assert not set(CORE_CLASSIFICATION_MODELS).intersection(suite)
 
 
 def test_default_suite_does_not_include_advanced_boosters():
@@ -648,6 +816,96 @@ def test_default_suite_does_not_import_optional_boosters():
     suite = create_classification_model_suite(n_jobs=1)
 
     assert not set(ADVANCED_DEPENDENCIES).intersection(suite)
+
+
+def test_default_suite_does_not_attempt_optional_imports(monkeypatch):
+    original_import = builtins.__import__
+
+    def guarded_import(
+        name,
+        globals=None,
+        locals=None,
+        fromlist=(),
+        level=0,
+    ):
+        if name in ADVANCED_DEPENDENCIES:
+            raise AssertionError(
+                f"A dependência opcional '{name}' não deveria ser importada."
+            )
+
+        return original_import(
+            name,
+            globals,
+            locals,
+            fromlist,
+            level,
+        )
+
+    monkeypatch.setattr(
+        builtins,
+        "__import__",
+        guarded_import,
+    )
+
+    suite = create_classification_model_suite(n_jobs=1)
+
+    assert tuple(suite) == DEFAULT_CLASSIFICATION_MODELS
+
+
+def test_suite_can_include_advanced_and_experimental_models(monkeypatch):
+    stub_classes = _install_optional_classifier_stubs(monkeypatch)
+
+    suite = create_classification_model_suite(
+        n_jobs=1,
+        include_core=True,
+        include_advanced=True,
+        include_experimental=True,
+    )
+
+    expected_names = (
+        DEFAULT_CLASSIFICATION_MODELS
+        + CORE_CLASSIFICATION_MODELS
+        + ADVANCED_CLASSIFICATION_MODELS
+        + EXPERIMENTAL_CLASSIFICATION_MODELS
+    )
+
+    assert tuple(suite) == expected_names
+    assert len(suite) == 11
+
+    for package_name, model_name in (
+        ("catboost", "catboost"),
+        ("lightgbm", "lightgbm"),
+        ("xgboost", "xgboost"),
+    ):
+        assert isinstance(
+            suite[model_name],
+            stub_classes[package_name],
+        )
+
+
+@pytest.mark.parametrize(
+    ("flag_name", "invalid_value"),
+    [
+        ("include_core", 1),
+        ("include_core", "yes"),
+        ("include_core", None),
+        ("include_advanced", 1),
+        ("include_advanced", "yes"),
+        ("include_advanced", None),
+        ("include_experimental", 1),
+        ("include_experimental", "yes"),
+        ("include_experimental", None),
+    ],
+)
+def test_model_suite_rejects_non_boolean_include_flags(
+    flag_name,
+    invalid_value,
+):
+    with pytest.raises(TypeError, match=flag_name):
+        create_classification_model_suite(
+            n_jobs=1,
+            **{flag_name: invalid_value},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +959,97 @@ def test_optional_booster_reports_missing_dependency(
         create_classification_model(model_name)
 
 
+@pytest.mark.parametrize(
+    (
+        "model_name",
+        "package_name",
+        "class_name",
+        "override_key",
+        "override_value",
+        "expected_defaults",
+    ),
+    [
+        (
+            "catboost",
+            "catboost",
+            "CatBoostClassifier",
+            "iterations",
+            17,
+            {
+                "depth": 8,
+                "learning_rate": 0.05,
+                "loss_function": "Logloss",
+                "random_seed": 123,
+                "thread_count": 2,
+                "verbose": False,
+                "allow_writing_files": False,
+            },
+        ),
+        (
+            "lightgbm",
+            "lightgbm",
+            "LGBMClassifier",
+            "n_estimators",
+            17,
+            {
+                "learning_rate": 0.05,
+                "num_leaves": 31,
+                "objective": "binary",
+                "random_state": 123,
+                "n_jobs": 2,
+                "verbosity": -1,
+            },
+        ),
+        (
+            "xgboost",
+            "xgboost",
+            "XGBClassifier",
+            "n_estimators",
+            17,
+            {
+                "max_depth": 6,
+                "learning_rate": 0.05,
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "objective": "binary:logistic",
+                "eval_metric": "logloss",
+                "tree_method": "hist",
+                "enable_categorical": True,
+                "random_state": 123,
+                "n_jobs": 2,
+            },
+        ),
+    ],
+)
+def test_optional_booster_factory_uses_expected_configuration(
+    monkeypatch,
+    model_name,
+    package_name,
+    class_name,
+    override_key,
+    override_value,
+    expected_defaults,
+):
+    stub_classes = _install_optional_classifier_stubs(monkeypatch)
+
+    model = create_classification_model(
+        model_name,
+        random_state=123,
+        n_jobs=2,
+        model_params={
+            override_key: override_value,
+        },
+    )
+
+    assert class_name == OPTIONAL_CLASSIFIER_IMPORTS[package_name]
+    assert isinstance(model, stub_classes[package_name])
+
+    assert model.parameters[override_key] == override_value
+
+    for parameter, expected_value in expected_defaults.items():
+        assert model.parameters[parameter] == expected_value
+
+
 # ---------------------------------------------------------------------------
 # Validação dos argumentos da fábrica
 # ---------------------------------------------------------------------------
@@ -733,6 +1082,38 @@ def test_factory_rejects_invalid_random_state(invalid_random_state):
             "logistic_regression",
             random_state=invalid_random_state,
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_random_state",
+    [
+        -1,
+        2**32,
+    ],
+)
+def test_factory_rejects_random_state_out_of_range(invalid_random_state):
+    with pytest.raises(ValueError, match="random_state"):
+        create_classification_model(
+            "logistic_regression",
+            random_state=invalid_random_state,
+        )
+
+
+@pytest.mark.parametrize(
+    "random_state",
+    [
+        0,
+        2**32 - 1,
+    ],
+)
+def test_factory_accepts_random_state_within_supported_range(random_state):
+    model = create_classification_model(
+        "random_forest",
+        random_state=random_state,
+        n_jobs=1,
+    )
+
+    assert model.random_state == random_state
 
 
 @pytest.mark.parametrize(
@@ -787,7 +1168,14 @@ def test_factory_rejects_non_string_parameter_keys():
         )
 
 
-@pytest.mark.parametrize("invalid_key", ["", " "])
+@pytest.mark.parametrize(
+    "invalid_key",
+    [
+        "",
+        " ",
+        "\t",
+    ],
+)
 def test_factory_rejects_empty_parameter_keys(invalid_key):
     with pytest.raises(ValueError, match="chaves"):
         create_classification_model(

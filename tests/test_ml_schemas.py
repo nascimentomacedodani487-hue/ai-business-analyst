@@ -1,6 +1,7 @@
 """Testes dos contratos e schemas do módulo de Machine Learning."""
 
 from dataclasses import FrozenInstanceError
+from types import MappingProxyType
 
 import pytest
 
@@ -425,7 +426,57 @@ def test_experiment_config_rejects_empty_hyperparameter_key():
         make_config(hyperparameters={" ": True})
 
 
-def test_experiment_config_copies_hyperparameters():
+def test_experiment_config_normalizes_hyperparameter_keys():
+    config = make_config(
+        hyperparameters={
+            " max_depth ": 10,
+        }
+    )
+
+    assert config.hyperparameters["max_depth"] == 10
+    assert " max_depth " not in config.hyperparameters
+
+
+def test_experiment_config_rejects_duplicate_normalized_hyperparameter_keys():
+    with pytest.raises(ValueError, match="duplicadas"):
+        make_config(
+            hyperparameters={
+                "max_depth": 8,
+                " max_depth ": 10,
+            }
+        )
+
+
+def test_experiment_config_rejects_invalid_nested_hyperparameter_key():
+    with pytest.raises(ValueError, match="chave inválida"):
+        make_config(
+            hyperparameters={
+                "model": {
+                    " ": 10,
+                }
+            }
+        )
+
+
+def test_experiment_config_rejects_non_json_hyperparameter_values():
+    with pytest.raises(TypeError, match="incompatível com JSON"):
+        make_config(
+            hyperparameters={
+                "estimator": object(),
+            }
+        )
+
+
+def test_experiment_config_rejects_non_finite_hyperparameter_values():
+    with pytest.raises(ValueError, match="não finito"):
+        make_config(
+            hyperparameters={
+                "learning_rate": float("nan"),
+            }
+        )
+
+
+def test_experiment_config_deeply_freezes_hyperparameters_and_copies_original():
     original = {
         "nested": {
             "values": [1, 2],
@@ -436,7 +487,23 @@ def test_experiment_config_copies_hyperparameters():
 
     original["nested"]["values"].append(3)
 
-    assert config.hyperparameters["nested"]["values"] == [1, 2]
+    assert isinstance(config.hyperparameters, MappingProxyType)
+    assert isinstance(config.hyperparameters["nested"], MappingProxyType)
+    assert isinstance(config.hyperparameters["nested"]["values"], tuple)
+
+    assert config.hyperparameters["nested"]["values"] == (1, 2)
+
+    with pytest.raises(TypeError):
+        config.hyperparameters["new_parameter"] = 10
+
+    with pytest.raises(TypeError):
+        config.hyperparameters["nested"]["new_parameter"] = 10
+
+    with pytest.raises(TypeError):
+        config.hyperparameters["nested"]["values"][0] = 99
+
+    with pytest.raises(AttributeError):
+        config.hyperparameters["nested"]["values"].append(3)
 
 
 def test_experiment_config_is_immutable():
@@ -532,6 +599,16 @@ def test_experiment_result_rejects_invalid_metric_names(metric_name):
         make_result(metrics={metric_name: 2.28})
 
 
+def test_experiment_result_rejects_duplicate_metric_names_after_normalization():
+    with pytest.raises(ValueError, match="duplicados"):
+        make_result(
+            metrics={
+                "accuracy": 0.90,
+                " accuracy ": 0.95,
+            }
+        )
+
+
 def test_experiment_result_rejects_non_mapping_metrics():
     with pytest.raises(TypeError, match="metrics"):
         make_result(metrics=[("mae", 2.28)])
@@ -565,6 +642,23 @@ def test_experiment_result_accepts_none_optional_text():
 def test_experiment_result_rejects_non_string_optional_text():
     with pytest.raises(TypeError, match="artifact_path"):
         make_result(artifact_path=123)
+
+
+def test_experiment_result_metrics_are_immutable_and_detached_from_source():
+    original_metrics = {
+        "mae": 2.28,
+        "r2": 0.87,
+    }
+
+    result = make_result(metrics=original_metrics)
+
+    original_metrics["mae"] = 99.0
+
+    assert isinstance(result.metrics, MappingProxyType)
+    assert result.metrics["mae"] == 2.28
+
+    with pytest.raises(TypeError):
+        result.metrics["mae"] = 10.0
 
 
 def test_experiment_result_is_immutable():

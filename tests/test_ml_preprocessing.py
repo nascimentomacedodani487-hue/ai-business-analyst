@@ -246,6 +246,37 @@ def test_infer_feature_columns_rejects_complex_columns():
         infer_feature_columns(dataframe)
 
 
+def test_infer_feature_columns_rejects_mixed_categorical_value_types():
+    dataframe = pd.DataFrame(
+        {
+            "category": pd.Series(
+                ["A", 1, "B"],
+                dtype=object,
+            )
+        }
+    )
+
+    with pytest.raises(TypeError, match="tipos mistos"):
+        infer_feature_columns(dataframe)
+
+
+@pytest.mark.parametrize("infinite_value", [np.inf, -np.inf])
+def test_infer_feature_columns_rejects_infinite_numeric_values_in_object_columns(
+    infinite_value,
+):
+    dataframe = pd.DataFrame(
+        {
+            "category": pd.Series(
+                [1.0, infinite_value],
+                dtype=object,
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="infinitos"):
+        infer_feature_columns(dataframe)
+
+
 # ---------------------------------------------------------------------------
 # Construção do pré-processador
 # ---------------------------------------------------------------------------
@@ -542,6 +573,39 @@ def test_preprocessor_does_not_learn_categories_from_future_data():
     assert np.isfinite(transformed).all()
 
 
+def test_preprocessor_does_not_learn_scaling_statistics_from_future_data():
+    X_train = pd.DataFrame(
+        {
+            "items_total": [10.0, 20.0, 30.0],
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "items_total": [1000.0],
+        }
+    )
+
+    preprocessor = create_preprocessor(
+        X_train,
+        scale_numeric=True,
+    )
+
+    preprocessor.fit(X_train)
+
+    numeric_pipeline = preprocessor.named_transformers_["numeric"]
+    scaler = numeric_pipeline.named_steps["scaler"]
+
+    assert scaler.mean_ == pytest.approx([20.0])
+    assert scaler.var_ == pytest.approx([200.0 / 3.0])
+
+    transformed = preprocessor.transform(X_future)
+
+    expected = (1000.0 - 20.0) / np.sqrt(200.0 / 3.0)
+
+    assert transformed[0, 0] == pytest.approx(expected)
+
+
 def test_preprocessor_ignores_unseen_categories(
     mixed_dataframe,
 ):
@@ -563,6 +627,89 @@ def test_preprocessor_ignores_unseen_categories(
     assert transformed.shape[0] == 1
     assert transformed.shape[1] == len(preprocessor.get_feature_names_out())
     assert np.isfinite(transformed).all()
+
+
+@pytest.mark.parametrize(
+    ("train_values", "future_values"),
+    [
+        (["Sao Paulo", "Recife"], [1, 2]),
+        ([1, 2], ["Sao Paulo", "Recife"]),
+    ],
+)
+def test_preprocessor_rejects_categorical_type_changes_between_fit_and_transform(
+    train_values,
+    future_values,
+):
+    X_train = pd.DataFrame(
+        {
+            "category": pd.Series(
+                train_values,
+                dtype=object,
+            )
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "category": pd.Series(
+                future_values,
+                dtype=object,
+            )
+        }
+    )
+
+    preprocessor = create_preprocessor(X_train)
+
+    preprocessor.fit(X_train)
+
+    with pytest.raises(TypeError, match="tipo"):
+        preprocessor.transform(X_future)
+
+
+# ---------------------------------------------------------------------------
+# Consistência de categorias numéricas
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("train_values", "future_value"),
+    [
+        ([1, 2, 1], 1.0),
+        ([1.0, 2.0, 1.0], 1),
+        ([-0.0, 1.0], 0),
+    ],
+)
+def test_preprocessor_normalizes_equivalent_numeric_categories_consistently(
+    train_values,
+    future_value,
+):
+    X_train = pd.DataFrame(
+        {
+            "category": pd.Series(
+                train_values,
+                dtype=object,
+            )
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "category": pd.Series(
+                [future_value],
+                dtype=object,
+            )
+        }
+    )
+
+    preprocessor = create_preprocessor(X_train)
+
+    transformed_train = preprocessor.fit_transform(X_train)
+    transformed_future = preprocessor.transform(X_future)
+
+    np.testing.assert_allclose(
+        transformed_future[0],
+        transformed_train[0],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -633,3 +780,156 @@ def test_preprocessor_preserves_all_missing_categorical_feature():
     assert transformed.shape == (3, 1)
     assert np.isfinite(transformed).all()
     assert np.all(transformed == 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Valores ausentes que aparecem somente na inferência
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "missing_value",
+    [
+        None,
+        np.nan,
+        pd.NA,
+    ],
+)
+def test_preprocessor_represents_missing_categories_not_seen_during_fit(
+    missing_value,
+):
+    X_train = pd.DataFrame(
+        {
+            "city": pd.Series(
+                ["Sao Paulo", "Recife", "Curitiba"],
+                dtype=object,
+            )
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "city": pd.Series(
+                [missing_value],
+                dtype=object,
+            )
+        }
+    )
+
+    preprocessor = create_preprocessor(X_train)
+
+    preprocessor.fit(X_train)
+
+    feature_names = preprocessor.get_feature_names_out()
+    missing_feature_name = "city___ML_MISSING__"
+
+    assert missing_feature_name in feature_names
+
+    transformed = preprocessor.transform(X_future)
+    missing_feature_index = list(feature_names).index(missing_feature_name)
+
+    assert transformed[0, missing_feature_index] == pytest.approx(1.0)
+    assert transformed[0].sum() == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Robustez com tipos anuláveis e valores extremos
+# ---------------------------------------------------------------------------
+
+
+def test_preprocessor_supports_pandas_string_dtype_with_missing_values():
+    dataframe = pd.DataFrame(
+        {
+            "city": pd.Series(
+                ["Sao Paulo", pd.NA, "Recife"],
+                dtype="string",
+            )
+        }
+    )
+
+    preprocessor = create_preprocessor(dataframe)
+
+    transformed = preprocessor.fit_transform(dataframe)
+
+    assert transformed.shape[0] == 3
+    assert np.isfinite(transformed).all()
+
+    feature_names = preprocessor.get_feature_names_out()
+
+    assert "city___ML_MISSING__" in feature_names
+
+
+def test_preprocessor_rejects_reserved_missing_token_during_fit():
+    dataframe = pd.DataFrame(
+        {
+            "city": [
+                "Sao Paulo",
+                "__ML_MISSING__",
+                None,
+            ]
+        }
+    )
+
+    preprocessor = create_preprocessor(dataframe)
+
+    with pytest.raises(ValueError, match="valor reservado"):
+        preprocessor.fit_transform(dataframe)
+
+
+def test_preprocessor_rejects_reserved_missing_token_during_transform():
+    X_train = pd.DataFrame(
+        {
+            "city": ["Sao Paulo", "Recife"],
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "city": ["__ML_MISSING__"],
+        }
+    )
+
+    preprocessor = create_preprocessor(X_train)
+
+    preprocessor.fit(X_train)
+
+    with pytest.raises(ValueError, match="valor reservado"):
+        preprocessor.transform(X_future)
+
+
+@pytest.mark.parametrize("scale_numeric", [False, True])
+def test_preprocessor_rejects_infinite_values_during_fit(scale_numeric):
+    dataframe = pd.DataFrame(
+        {
+            "value": [1.0, np.inf, 3.0, -np.inf],
+        }
+    )
+
+    preprocessor = create_preprocessor(
+        dataframe,
+        scale_numeric=scale_numeric,
+    )
+
+    with pytest.raises(ValueError, match="infinito"):
+        preprocessor.fit_transform(dataframe)
+
+
+def test_preprocessor_rejects_infinite_values_during_transform():
+    X_train = pd.DataFrame(
+        {
+            "value": [10.0, 20.0, 30.0],
+        }
+    )
+
+    X_future = pd.DataFrame(
+        {
+            "value": [np.inf],
+        }
+    )
+
+    preprocessor = create_preprocessor(X_train)
+
+    preprocessor.fit(X_train)
+
+    with pytest.raises(ValueError, match="infinito"):
+        preprocessor.transform(X_future)

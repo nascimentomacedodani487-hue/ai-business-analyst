@@ -5,12 +5,14 @@ import pandas as pd
 import pytest
 
 from ai_analyst.ml.metrics import (
+    calculate_calibration_curve,
     calculate_classification_metrics,
+    calculate_regression_metrics,
     predict_labels_from_probabilities,
 )
 
 # ---------------------------------------------------------------------------
-# Métricas básicas
+# Métricas básicas de classificação
 # ---------------------------------------------------------------------------
 
 
@@ -153,6 +155,8 @@ def test_metrics_reports_missing_probability_metrics_when_not_supplied():
     assert metrics["average_precision"] is None
     assert metrics["brier_score"] is None
     assert metrics["log_loss"] is None
+    assert metrics["expected_calibration_error"] is None
+    assert metrics["maximum_calibration_error"] is None
 
 
 def test_metrics_uses_probability_for_ranking_when_score_is_not_supplied():
@@ -448,6 +452,32 @@ def test_metrics_rejects_non_numeric_scores():
         )
 
 
+@pytest.mark.parametrize(
+    "invalid_scores",
+    [
+        [0.1 + 0.2j, 0.9],
+        np.array([0.1 + 0.2j, 0.9], dtype=np.complex128),
+        np.array([0.1 + 0.2j, 0.9], dtype=object),
+    ],
+)
+def test_metrics_rejects_complex_scores(invalid_scores):
+    with pytest.raises(TypeError, match="valores reais"):
+        calculate_classification_metrics(
+            [0, 1],
+            [0, 1],
+            y_score=invalid_scores,
+        )
+
+
+def test_metrics_rejects_scores_that_overflow_float64_conversion():
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_classification_metrics(
+            [0, 1],
+            [0, 1],
+            y_score=[10**400, 0.9],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Validação de probabilidades
 # ---------------------------------------------------------------------------
@@ -503,6 +533,32 @@ def test_metrics_rejects_multidimensional_probabilities():
             [0, 1],
             [0, 1],
             y_probability=[[0.1], [0.9]],
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_probabilities",
+    [
+        [0.1 + 0.2j, 0.9],
+        np.array([0.1 + 0.2j, 0.9], dtype=np.complex128),
+        np.array([0.1 + 0.2j, 0.9], dtype=object),
+    ],
+)
+def test_metrics_rejects_complex_probabilities(invalid_probabilities):
+    with pytest.raises(TypeError, match="valores reais"):
+        calculate_classification_metrics(
+            [0, 1],
+            [0, 1],
+            y_probability=invalid_probabilities,
+        )
+
+
+def test_metrics_rejects_probabilities_that_overflow_float64_conversion():
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_classification_metrics(
+            [0, 1],
+            [0, 1],
+            y_probability=[10**400, 0.9],
         )
 
 
@@ -644,4 +700,729 @@ def test_threshold_rejects_identical_class_labels():
             [0.2, 0.8],
             positive_label=1,
             negative_label=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_probabilities",
+    [
+        [0.2 + 0.1j, 0.8],
+        np.array([0.2 + 0.1j, 0.8], dtype=np.complex128),
+        np.array([0.2 + 0.1j, 0.8], dtype=object),
+    ],
+)
+def test_threshold_rejects_complex_probabilities(invalid_probabilities):
+    with pytest.raises(TypeError, match="valores reais"):
+        predict_labels_from_probabilities(invalid_probabilities)
+
+
+def test_threshold_rejects_probabilities_that_overflow_float64_conversion():
+    with pytest.raises(TypeError, match="numéricos"):
+        predict_labels_from_probabilities(
+            [10**400, 0.8],
+        )
+
+
+# ===========================================================================
+# MÉTRICAS DE REGRESSÃO
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# Métricas básicas
+# ---------------------------------------------------------------------------
+
+
+def test_regression_metrics_calculates_perfect_predictions():
+    y_true = np.array([10.0, 20.0, 30.0, 40.0])
+    y_pred = np.array([10.0, 20.0, 30.0, 40.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(0.0)
+    assert metrics["rmse"] == pytest.approx(0.0)
+    assert metrics["medae"] == pytest.approx(0.0)
+    assert metrics["r2"] == pytest.approx(1.0)
+    assert metrics["wape"] == pytest.approx(0.0)
+    assert metrics["sample_count"] == 4
+
+
+def test_regression_metrics_calculates_expected_error_values():
+    y_true = np.array([10.0, 20.0, 30.0])
+    y_pred = np.array([12.0, 18.0, 33.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(7.0 / 3.0)
+    assert metrics["rmse"] == pytest.approx(np.sqrt(17.0 / 3.0))
+    assert metrics["medae"] == pytest.approx(2.0)
+    assert metrics["r2"] == pytest.approx(0.915)
+    assert metrics["wape"] == pytest.approx((7.0 / 60.0) * 100.0)
+    assert metrics["sample_count"] == 3
+
+
+def test_regression_metrics_returns_expected_metric_keys():
+    metrics = calculate_regression_metrics(
+        [10.0, 20.0, 30.0],
+        [11.0, 19.0, 31.0],
+    )
+
+    assert set(metrics) == {
+        "mae",
+        "rmse",
+        "medae",
+        "r2",
+        "wape",
+        "sample_count",
+    }
+
+
+def test_regression_metrics_returns_finite_error_metrics():
+    metrics = calculate_regression_metrics(
+        [10.0, 20.0, 30.0, 40.0],
+        [12.0, 18.0, 33.0, 38.0],
+    )
+
+    for metric_name in ("mae", "rmse", "medae", "wape"):
+        assert np.isfinite(metrics[metric_name])
+
+
+def test_regression_metrics_accepts_pandas_series():
+    y_true = pd.Series([10.0, 20.0, 30.0])
+    y_pred = pd.Series([11.0, 19.0, 29.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(1.0)
+    assert metrics["sample_count"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Comportamento das métricas
+# ---------------------------------------------------------------------------
+
+
+def test_regression_metrics_median_absolute_error_is_robust_to_outlier():
+    y_true = np.array([1.0, 2.0, 3.0, 4.0, 100.0])
+    y_pred = np.array([1.0, 2.0, 3.0, 4.0, 0.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(20.0)
+    assert metrics["medae"] == pytest.approx(0.0)
+    assert metrics["rmse"] == pytest.approx(np.sqrt(2000.0))
+
+
+def test_regression_metrics_rmse_penalizes_large_errors_more_than_mae():
+    y_true = np.array([10.0, 10.0, 10.0, 10.0])
+    y_pred = np.array([10.0, 10.0, 10.0, 30.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(5.0)
+    assert metrics["rmse"] == pytest.approx(10.0)
+    assert metrics["rmse"] > metrics["mae"]
+
+
+def test_regression_metrics_can_return_negative_r2():
+    y_true = np.array([10.0, 20.0, 30.0])
+    y_pred = np.array([100.0, 100.0, 100.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["r2"] < 0.0
+
+
+def test_regression_metrics_accepts_zero_actual_values_when_wape_is_defined():
+    y_true = np.array([0.0, 10.0, 20.0])
+    y_pred = np.array([1.0, 10.0, 20.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(1.0 / 3.0)
+    assert metrics["wape"] == pytest.approx((1.0 / 30.0) * 100.0)
+
+
+def test_regression_metrics_wape_uses_absolute_actual_values():
+    y_true = np.array([-10.0, 20.0, -30.0])
+    y_pred = np.array([-8.0, 18.0, -27.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    expected_wape = (2.0 + 2.0 + 3.0) / (10.0 + 20.0 + 30.0) * 100.0
+
+    assert metrics["wape"] == pytest.approx(expected_wape)
+
+
+def test_regression_metrics_accepts_negative_targets():
+    y_true = np.array([-10.0, -5.0, 0.0, 5.0])
+    y_pred = np.array([-9.0, -6.0, 0.0, 4.0])
+
+    metrics = calculate_regression_metrics(
+        y_true,
+        y_pred,
+    )
+
+    assert metrics["mae"] == pytest.approx(0.75)
+    assert metrics["wape"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Casos em que determinadas métricas são indefinidas
+# ---------------------------------------------------------------------------
+
+
+def test_regression_metrics_returns_none_for_r2_with_single_observation():
+    metrics = calculate_regression_metrics(
+        [10.0],
+        [12.0],
+    )
+
+    assert metrics["mae"] == pytest.approx(2.0)
+    assert metrics["rmse"] == pytest.approx(2.0)
+    assert metrics["medae"] == pytest.approx(2.0)
+    assert metrics["r2"] is None
+    assert metrics["wape"] == pytest.approx(20.0)
+
+
+def test_regression_metrics_returns_none_for_r2_with_constant_target():
+    metrics = calculate_regression_metrics(
+        [10.0, 10.0, 10.0],
+        [10.0, 11.0, 12.0],
+    )
+
+    assert metrics["mae"] == pytest.approx(1.0)
+    assert metrics["rmse"] == pytest.approx(np.sqrt(5.0 / 3.0))
+    assert metrics["medae"] == pytest.approx(1.0)
+    assert metrics["r2"] is None
+
+
+def test_regression_metrics_returns_none_for_wape_when_actual_sum_is_zero():
+    metrics = calculate_regression_metrics(
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 3.0],
+    )
+
+    assert metrics["mae"] == pytest.approx(2.0)
+    assert metrics["rmse"] == pytest.approx(np.sqrt(14.0 / 3.0))
+    assert metrics["medae"] == pytest.approx(2.0)
+    assert metrics["r2"] is None
+    assert metrics["wape"] is None
+
+
+def test_regression_metrics_returns_zero_wape_for_perfect_zero_targets():
+    metrics = calculate_regression_metrics(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    )
+
+    assert metrics["mae"] == pytest.approx(0.0)
+    assert metrics["rmse"] == pytest.approx(0.0)
+    assert metrics["medae"] == pytest.approx(0.0)
+    assert metrics["r2"] is None
+    assert metrics["wape"] is None
+
+
+# ---------------------------------------------------------------------------
+# Validação dos vetores de regressão
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred"),
+    [
+        ([], []),
+        (None, [10.0, 20.0]),
+        ([10.0, 20.0], None),
+    ],
+)
+def test_regression_metrics_rejects_empty_or_invalid_vectors(y_true, y_pred):
+    with pytest.raises((TypeError, ValueError)):
+        calculate_regression_metrics(
+            y_true,
+            y_pred,
+        )
+
+
+def test_regression_metrics_rejects_multidimensional_y_true():
+    with pytest.raises(ValueError, match="unidimensional"):
+        calculate_regression_metrics(
+            [[10.0], [20.0]],
+            [10.0, 20.0],
+        )
+
+
+def test_regression_metrics_rejects_multidimensional_y_pred():
+    with pytest.raises(ValueError, match="unidimensional"):
+        calculate_regression_metrics(
+            [10.0, 20.0],
+            [[10.0], [20.0]],
+        )
+
+
+def test_regression_metrics_rejects_different_vector_lengths():
+    with pytest.raises(ValueError, match="mesmo tamanho"):
+        calculate_regression_metrics(
+            [10.0, 20.0, 30.0],
+            [10.0, 20.0],
+        )
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred"),
+    [
+        ([10.0, None, 30.0], [10.0, 20.0, 30.0]),
+        ([10.0, np.nan, 30.0], [10.0, 20.0, 30.0]),
+        ([10.0, 20.0, 30.0], [10.0, pd.NA, 30.0]),
+    ],
+)
+def test_regression_metrics_rejects_missing_values(y_true, y_pred):
+    with pytest.raises(ValueError, match="ausentes"):
+        calculate_regression_metrics(
+            y_true,
+            y_pred,
+        )
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred"),
+    [
+        ([10.0, np.inf], [10.0, 20.0]),
+        ([10.0, -np.inf], [10.0, 20.0]),
+        ([10.0, 20.0], [10.0, np.inf]),
+        ([10.0, 20.0], [10.0, -np.inf]),
+    ],
+)
+def test_regression_metrics_rejects_infinite_values(y_true, y_pred):
+    with pytest.raises(ValueError, match="finitos"):
+        calculate_regression_metrics(
+            y_true,
+            y_pred,
+        )
+
+
+def test_regression_metrics_rejects_non_numeric_y_true():
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_regression_metrics(
+            ["short", "long"],
+            [10.0, 20.0],
+        )
+
+
+def test_regression_metrics_rejects_non_numeric_y_pred():
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_regression_metrics(
+            [10.0, 20.0],
+            ["short", "long"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred"),
+    [
+        ([1.0 + 2.0j, 2.0 + 0.0j], [1.0, 2.0]),
+        ([1.0, 2.0], [1.0 + 2.0j, 2.0 + 0.0j]),
+        (
+            np.array([1.0 + 2.0j, 2.0 + 0.0j], dtype=object),
+            [1.0, 2.0],
+        ),
+    ],
+)
+def test_regression_metrics_rejects_complex_values(y_true, y_pred):
+    with pytest.raises(TypeError, match="valores reais"):
+        calculate_regression_metrics(
+            y_true,
+            y_pred,
+        )
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred"),
+    [
+        ([10**400, 20.0], [10.0, 20.0]),
+        ([10.0, 20.0], [10**400, 20.0]),
+    ],
+)
+def test_regression_metrics_rejects_values_that_overflow_float64_conversion(
+    y_true,
+    y_pred,
+):
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_regression_metrics(
+            y_true,
+            y_pred,
+        )
+
+
+# ===========================================================================
+# DIAGNÓSTICO DE CALIBRAÇÃO
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# Curva de calibração
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_curve_calculates_expected_uniform_bins():
+    curve = calculate_calibration_curve(
+        y_true=[0, 1, 0, 1],
+        y_probability=[0.1, 0.8, 0.4, 0.9],
+        n_bins=2,
+    )
+
+    assert curve["bin_lower_bounds"] == pytest.approx((0.0, 0.5))
+    assert curve["bin_upper_bounds"] == pytest.approx((0.5, 1.0))
+    assert curve["mean_predicted_probability"] == pytest.approx((0.25, 0.85))
+    assert curve["observed_positive_rate"] == pytest.approx((0.0, 1.0))
+    assert curve["sample_count"] == (2, 2)
+
+
+def test_calibration_curve_preserves_empty_bins():
+    curve = calculate_calibration_curve(
+        y_true=[0, 1],
+        y_probability=[0.05, 0.95],
+        n_bins=4,
+    )
+
+    assert curve["sample_count"] == (1, 0, 0, 1)
+
+    assert curve["mean_predicted_probability"] == (
+        pytest.approx(0.05),
+        None,
+        None,
+        pytest.approx(0.95),
+    )
+
+    assert curve["observed_positive_rate"] == (
+        pytest.approx(0.0),
+        None,
+        None,
+        pytest.approx(1.0),
+    )
+
+
+def test_calibration_curve_assigns_boundary_probabilities_consistently():
+    curve = calculate_calibration_curve(
+        y_true=[0, 1, 1],
+        y_probability=[0.0, 0.5, 1.0],
+        n_bins=2,
+    )
+
+    # As faixas são [0.0, 0.5) e [0.5, 1.0].
+    # O valor 0.5 pertence à segunda faixa.
+    # O valor 1.0 também pertence à última faixa.
+    assert curve["sample_count"] == (1, 2)
+    assert curve["mean_predicted_probability"] == pytest.approx((0.0, 0.75))
+    assert curve["observed_positive_rate"] == pytest.approx((0.0, 1.0))
+
+
+def test_calibration_curve_supports_custom_class_labels():
+    curve = calculate_calibration_curve(
+        y_true=["delivered", "canceled", "delivered", "canceled"],
+        y_probability=[0.1, 0.8, 0.4, 0.9],
+        n_bins=2,
+        positive_label="canceled",
+        negative_label="delivered",
+    )
+
+    assert curve["sample_count"] == (2, 2)
+    assert curve["observed_positive_rate"] == pytest.approx((0.0, 1.0))
+
+
+def test_calibration_curve_supports_partitions_with_only_one_class():
+    curve = calculate_calibration_curve(
+        y_true=[0, 0, 0],
+        y_probability=[0.1, 0.2, 0.3],
+        n_bins=2,
+    )
+
+    assert curve["sample_count"] == (3, 0)
+    assert curve["observed_positive_rate"][0] == pytest.approx(0.0)
+    assert curve["observed_positive_rate"][1] is None
+
+
+def test_calibration_curve_uses_default_ten_bins():
+    curve = calculate_calibration_curve(
+        y_true=[0, 1],
+        y_probability=[0.1, 0.9],
+    )
+
+    assert len(curve["bin_lower_bounds"]) == 10
+    assert len(curve["bin_upper_bounds"]) == 10
+    assert len(curve["sample_count"]) == 10
+    assert sum(curve["sample_count"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Expected Calibration Error e Maximum Calibration Error
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_calculates_expected_calibration_error_and_maximum_gap():
+    metrics = calculate_classification_metrics(
+        y_true=[0, 1, 0, 1],
+        y_pred=[0, 1, 0, 1],
+        y_probability=[0.1, 0.8, 0.4, 0.9],
+        calibration_n_bins=2,
+    )
+
+    assert metrics["expected_calibration_error"] == pytest.approx(0.20)
+    assert metrics["maximum_calibration_error"] == pytest.approx(0.25)
+
+
+def test_metrics_returns_zero_calibration_errors_for_perfect_probabilities():
+    metrics = calculate_classification_metrics(
+        y_true=[0, 1, 0, 1],
+        y_pred=[0, 1, 0, 1],
+        y_probability=[0.0, 1.0, 0.0, 1.0],
+        calibration_n_bins=2,
+    )
+
+    assert metrics["expected_calibration_error"] == pytest.approx(0.0)
+    assert metrics["maximum_calibration_error"] == pytest.approx(0.0)
+
+
+def test_metrics_calculates_calibration_errors_with_empty_bins():
+    metrics = calculate_classification_metrics(
+        y_true=[0, 1],
+        y_pred=[0, 1],
+        y_probability=[0.05, 0.95],
+        calibration_n_bins=4,
+    )
+
+    assert metrics["expected_calibration_error"] == pytest.approx(0.05)
+    assert metrics["maximum_calibration_error"] == pytest.approx(0.05)
+
+
+def test_metrics_calibration_bin_count_changes_diagnostic_resolution():
+    y_true = [0, 1]
+    y_pred = [0, 1]
+    probabilities = [0.1, 0.4]
+
+    two_bins = calculate_classification_metrics(
+        y_true,
+        y_pred,
+        y_probability=probabilities,
+        calibration_n_bins=2,
+    )
+
+    four_bins = calculate_classification_metrics(
+        y_true,
+        y_pred,
+        y_probability=probabilities,
+        calibration_n_bins=4,
+    )
+
+    assert two_bins["expected_calibration_error"] == pytest.approx(0.25)
+    assert four_bins["expected_calibration_error"] == pytest.approx(0.35)
+
+    assert (
+        two_bins["expected_calibration_error"]
+        != four_bins["expected_calibration_error"]
+    )
+
+
+def test_metrics_calibration_errors_are_none_without_probabilities():
+    metrics = calculate_classification_metrics(
+        y_true=[0, 1, 0, 1],
+        y_pred=[0, 1, 0, 1],
+        y_score=[-1.0, 1.0, -0.5, 0.5],
+    )
+
+    assert metrics["expected_calibration_error"] is None
+    assert metrics["maximum_calibration_error"] is None
+
+
+# ---------------------------------------------------------------------------
+# Validação de quantidade de faixas
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_bins", "exception_type"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (np.bool_(True), TypeError),
+        (1.5, TypeError),
+        ("2", TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_calibration_curve_rejects_invalid_bin_count(
+    n_bins,
+    exception_type,
+):
+    with pytest.raises(exception_type, match="n_bins"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=[0.1, 0.9],
+            n_bins=n_bins,
+        )
+
+
+@pytest.mark.parametrize(
+    ("n_bins", "exception_type"),
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_classification_metrics_rejects_invalid_calibration_bin_count(
+    n_bins,
+    exception_type,
+):
+    with pytest.raises(exception_type, match="n_bins"):
+        calculate_classification_metrics(
+            y_true=[0, 1],
+            y_pred=[0, 1],
+            calibration_n_bins=n_bins,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Validação de rótulos da curva
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_curve_rejects_identical_class_labels():
+    with pytest.raises(ValueError, match="devem ser distintos"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=[0.1, 0.9],
+            positive_label=1,
+            negative_label=1,
+        )
+
+
+def test_calibration_curve_rejects_unexpected_true_class():
+    with pytest.raises(ValueError, match="classes diferentes"):
+        calculate_calibration_curve(
+            y_true=[0, 1, 2],
+            y_probability=[0.1, 0.9, 0.8],
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_y_true",
+    [
+        [],
+        [0, None],
+        [0, np.nan],
+    ],
+)
+def test_calibration_curve_rejects_empty_or_missing_labels(invalid_y_true):
+    with pytest.raises(ValueError):
+        calculate_calibration_curve(
+            y_true=invalid_y_true,
+            y_probability=[0.1, 0.9],
+        )
+
+
+def test_calibration_curve_rejects_multidimensional_true_labels():
+    with pytest.raises(ValueError, match="unidimensional"):
+        calculate_calibration_curve(
+            y_true=[[0], [1]],
+            y_probability=[0.1, 0.9],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Validação de probabilidades da curva
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_curve_rejects_probability_length_mismatch():
+    with pytest.raises(ValueError, match="mesmo tamanho"):
+        calculate_calibration_curve(
+            y_true=[0, 1, 0],
+            y_probability=[0.1, 0.9],
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_probabilities",
+    [
+        [],
+        [0.1, np.nan],
+        [0.1, np.inf],
+        [0.1, -np.inf],
+    ],
+)
+def test_calibration_curve_rejects_empty_or_non_finite_probabilities(
+    invalid_probabilities,
+):
+    with pytest.raises(ValueError):
+        calculate_calibration_curve(
+            y_true=[0, 1] if len(invalid_probabilities) == 2 else [0],
+            y_probability=invalid_probabilities,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_probabilities",
+    [
+        [-0.1, 0.9],
+        [0.1, 1.1],
+    ],
+)
+def test_calibration_curve_rejects_probabilities_outside_unit_interval(
+    invalid_probabilities,
+):
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=invalid_probabilities,
+        )
+
+
+def test_calibration_curve_rejects_multidimensional_probabilities():
+    with pytest.raises(ValueError, match="unidimensional"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=[[0.1], [0.9]],
+        )
+
+
+def test_calibration_curve_rejects_non_numeric_probabilities():
+    with pytest.raises(TypeError, match="numéricos"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=["low", "high"],
+        )
+
+
+def test_calibration_curve_rejects_complex_probabilities():
+    with pytest.raises(TypeError, match="valores reais"):
+        calculate_calibration_curve(
+            y_true=[0, 1],
+            y_probability=[0.1 + 0.2j, 0.9],
         )

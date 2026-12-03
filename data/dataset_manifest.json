@@ -1,0 +1,42 @@
+{
+  "manifest_schema_version": 1,
+  "dataset": {
+    "name": "Synthetic Delivery Dataset",
+    "version": "v1",
+    "period": "2025",
+    "description": "Dataset sintético de pedidos, clientes, restaurantes e entregadores para experimentos de Machine Learning."
+  },
+  "generation": {
+    "module": "ai_analyst.data.generate",
+    "function": "generate_tables",
+    "source_file": "src/ai_analyst/data/generate.py",
+    "parameters": {
+      "seed": 42,
+      "n_orders": 60000
+    }
+  },
+  "storage": {
+    "format": "DuckDB",
+    "path": "data/delivery.duckdb"
+  },
+  "row_counts": {
+    "restaurants": 200,
+    "customers": 5000,
+    "couriers": 300,
+    "orders": 60000
+  },
+  "order_status_counts": {
+    "delivered": 57828,
+    "canceled": 2172
+  },
+  "fingerprints": {
+    "algorithm": "sha256-canonical-v2",
+    "global_sha256": "afa08c8c3ab9bda658c927b4c9192c169223ef3e1fa7ec038c043618acf4503e",
+    "tables": {
+      "restaurants": "da76ed46b963a077141ab994704c1a4013d5a4b71e546567673361465d9c54a1",
+      "customers": "318650b611e31f58d474f43a7a87346fb52aed379c6ac4005ce069769dd77007",
+      "couriers": "f5295acd7e5ea722697477a2ddf7b7c91aa642d545910a5250c558947402dea6",
+      "orders": "8192d4285fcdef0b488b9881d5129423208275cbe304dc5e511a21fe5aa2f8ac"
+    }
+  }
+}

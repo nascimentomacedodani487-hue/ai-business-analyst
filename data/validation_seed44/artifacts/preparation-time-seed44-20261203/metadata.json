@@ -1,0 +1,42 @@
+{
+  "artifact_filename": "model.joblib",
+  "artifact_sha256": "46b5121b9c3da2f21fcc8f23db92effa2f7418180bd875878797b2466562baf6",
+  "artifact_size_bytes": 1924,
+  "created_at": "2026-12-03T11:42:04.597012+00:00",
+  "dataset_fingerprint": "c2c4c7ccfe1976ced6ad63fd9f054367b3346718ea144792464f2c783675a281",
+  "dataset_name": "Synthetic Delivery Dataset",
+  "dataset_version": "v1",
+  "environment": {
+    "joblib": "1.6.0",
+    "numpy": "2.5.4",
+    "python": "3.14.5",
+    "scikit_learn": "1.9.1"
+  },
+  "experiment_id": "preparation-time-seed44-20261203",
+  "feature_names": [
+    "restaurant_category",
+    "is_peak"
+  ],
+  "hyperparameters": {
+    "final_fit_seconds": 0.1079609000007622,
+    "mean_validation_mae": 3.155362502153384,
+    "mean_validation_rmse": 3.960519869924765,
+    "model_params": {},
+    "scale_numeric": true,
+    "selection_metric": "mean_validation_mae",
+    "validation_windows": [
+      [
+        "2025-09-01",
+        "2025-09-30"
+      ],
+      [
+        "2025-10-01",
+        "2025-10-31"
+      ]
+    ]
+  },
+  "model_name": "ridge",
+  "random_seed": 42,
+  "schema_version": 1,
+  "task_type": "regression"
+}

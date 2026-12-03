@@ -44,6 +44,13 @@ class TemporalSplit:
     Os DataFrames são armazenados como cópias independentes dos dados
     recebidos. Eles podem ser manipulados pelo consumidor sem modificar
     o DataFrame original.
+
+    Uma mesma data do calendário não pode aparecer simultaneamente
+    nas partições de treino e teste, mesmo quando os timestamps são
+    diferentes dentro daquele dia.
+
+    As duas partições devem possuir exatamente as mesmas colunas
+    e na mesma ordem.
     """
 
     train: pd.DataFrame = field(repr=False, compare=False)
@@ -61,11 +68,19 @@ class TemporalSplit:
         if not isinstance(self.test, pd.DataFrame):
             raise TypeError("'test' deve ser um pandas.DataFrame.")
 
+        # A validação de partições vazias precede a comparação de schemas.
+        # Assim, preservamos os erros específicos para treino e teste vazios.
         if self.train.empty:
             raise ValueError("A partição de treino não pode estar vazia.")
 
         if self.test.empty:
             raise ValueError("A partição de teste não pode estar vazia.")
+
+        if tuple(self.train.columns) != tuple(self.test.columns):
+            raise ValueError(
+                "'train' e 'test' devem possuir exatamente "
+                "as mesmas colunas e na mesma ordem."
+            )
 
         if not isinstance(self.time_column, str) or not self.time_column.strip():
             raise ValueError("'time_column' deve ser um texto não vazio.")
@@ -75,6 +90,14 @@ class TemporalSplit:
 
         train_timestamps = _normalize_time_column(train, self.time_column)
         test_timestamps = _normalize_time_column(test, self.time_column)
+
+        # A compatibilidade deve ser verificada entre as próprias partições
+        # antes de comparar seus limites temporais.
+        _validate_timezone_compatibility(
+            train_timestamps,
+            pd.Timestamp(test_timestamps.min()),
+            "test_start",
+        )
 
         actual_bounds = {
             "train_start": pd.Timestamp(train_timestamps.min()),
@@ -112,6 +135,11 @@ class TemporalSplit:
                 "As partições possuem sobreposição temporal: "
                 "o treino deve terminar antes do teste."
             )
+
+        _validate_disjoint_calendar_dates(
+            train_timestamps,
+            test_timestamps,
+        )
 
         object.__setattr__(self, "train", train)
         object.__setattr__(self, "test", test)
@@ -189,7 +217,17 @@ def _normalize_time_column(
     dataframe: pd.DataFrame,
     time_column: str,
 ) -> pd.Series:
-    """Valida e converte a coluna temporal para datetime."""
+    """Valida e converte a coluna temporal para datetime.
+
+    Valores numéricos e booleanos são rejeitados explicitamente.
+    O pandas interpreta inteiros e floats como offsets temporais
+    (por padrão, nanossegundos desde a época Unix), o que não é
+    apropriado para uma coluna que deveria conter datas ou timestamps.
+
+    A validação também verifica valores individuais em colunas object,
+    impedindo que números misturados com strings sejam convertidos
+    silenciosamente em timestamps.
+    """
 
     if not isinstance(dataframe, pd.DataFrame):
         raise TypeError("'dataframe' deve ser um pandas.DataFrame.")
@@ -208,9 +246,43 @@ def _normalize_time_column(
             f"A coluna temporal '{time_column}' não foi encontrada no DataFrame."
         )
 
+    values = dataframe[time_column]
+
+    if pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(
+        values.dtype
+    ):
+        raise ValueError(
+            f"A coluna temporal '{time_column}' não pode conter "
+            "valores numéricos ou booleanos. "
+            "Utilize datas ou timestamps explícitos."
+        )
+
+    non_null_values = values.dropna()
+
+    accepted_types = (
+        str,
+        date,
+        datetime,
+        pd.Timestamp,
+        np.datetime64,
+    )
+
+    invalid_types = non_null_values.map(
+        lambda value: not isinstance(value, accepted_types)
+    )
+
+    if invalid_types.any():
+        invalid_examples = non_null_values.loc[invalid_types].head(5).tolist()
+
+        raise ValueError(
+            f"A coluna temporal '{time_column}' possui tipos de valores "
+            "incompatíveis. São aceitas strings de datas, date, datetime "
+            f"e pandas.Timestamp. Exemplos inválidos: {invalid_examples}."
+        )
+
     try:
         timestamps = pd.to_datetime(
-            dataframe[time_column],
+            values,
             errors="raise",
             format="mixed",
         )
@@ -252,6 +324,36 @@ def _validate_timezone_compatibility(
         raise ValueError(
             f"'{field_name}' e a coluna temporal devem utilizar "
             "o mesmo padrão de fuso horário: ambos com fuso ou ambos sem fuso."
+        )
+
+
+def _validate_disjoint_calendar_dates(
+    train_timestamps: pd.Series,
+    test_timestamps: pd.Series,
+) -> None:
+    """Impede que uma mesma data apareça no treino e no teste.
+
+    A comparação utiliza a data do calendário representada por cada
+    timestamp, respeitando o fuso horário presente na própria série.
+
+    Horários diferentes não permitem dividir registros do mesmo dia
+    entre as duas partições.
+    """
+
+    train_dates = set(train_timestamps.dt.date)
+    test_dates = set(test_timestamps.dt.date)
+
+    shared_dates = sorted(train_dates.intersection(test_dates))
+
+    if shared_dates:
+        examples = ", ".join(
+            calendar_date.isoformat() for calendar_date in shared_dates[:5]
+        )
+
+        raise ValueError(
+            "Uma mesma data não pode aparecer simultaneamente "
+            "nas partições de treino e teste. "
+            f"Datas compartilhadas: {examples}."
         )
 
 
@@ -363,6 +465,9 @@ def temporal_train_test_split(
     Registros entre train_end e test_start não entram em nenhuma
     partição. Isso permite manter um intervalo temporal de separação.
 
+    Uma mesma data do calendário não pode ser compartilhada entre
+    treino e teste, mesmo quando os limites são timestamps intradiários.
+
     Args:
         dataframe: Dados que serão divididos.
         time_column: Coluna utilizada como referência temporal.
@@ -377,7 +482,7 @@ def temporal_train_test_split(
     Raises:
         TypeError: Se os tipos de entrada forem incompatíveis.
         ValueError: Se as datas ou os dados forem inválidos ou
-            produzirem partições vazias.
+            produzirem partições vazias ou compartilhamento de datas.
     """
 
     timestamps = _normalize_time_column(dataframe, time_column)
@@ -468,6 +573,9 @@ def expanding_window_splits(
     Os períodos de teste devem ser informados em ordem cronológica
     e não podem se sobrepor.
 
+    Uma mesma data do calendário não pode ser dividida entre o
+    treinamento e o teste de nenhuma janela.
+
     Args:
         dataframe: Dados que serão divididos.
         time_column: Coluna utilizada como referência temporal.
@@ -480,7 +588,8 @@ def expanding_window_splits(
     Raises:
         TypeError: Se test_windows não for uma sequência válida.
         ValueError: Se os intervalos forem inválidos, estiverem
-            desordenados, sobrepostos ou produzirem partições vazias.
+            desordenados, sobrepostos ou produzirem partições vazias
+            ou compartilhamento de datas.
     """
 
     if isinstance(test_windows, (str, bytes)) or not isinstance(

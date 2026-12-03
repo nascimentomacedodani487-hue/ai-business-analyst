@@ -2,6 +2,7 @@
 
 Baselines disponíveis:
 - MeanRegressor: previsão pela média do alvo de treinamento.
+- MedianRegressor: previsão pela mediana do alvo de treinamento.
 - CityWeekdayMeanBaseline: média histórica por cidade e dia da semana.
 - SeasonalNaiveBaseline: previsão sazonal usando o mesmo dia da semana
   da semana anterior.
@@ -16,6 +17,7 @@ O módulo não depende de scikit-learn ou statsmodels.
 from __future__ import annotations
 
 from collections.abc import Hashable
+from datetime import date, datetime
 from typing import Any
 
 import numpy as np
@@ -49,6 +51,67 @@ def _validate_dataframe(
         raise ValueError(f"'{context}' não contém as colunas obrigatórias: {names}.")
 
 
+def _validate_datetime_input(
+    values: pd.Series,
+    date_column: str,
+    context: str,
+) -> None:
+    """Rejeita números e tipos incompatíveis antes da conversão para datetime.
+
+    O pandas pode interpretar inteiros e floats como nanossegundos desde
+    a época Unix. Para colunas temporais, esse comportamento é ambíguo
+    e poderia transformar números em timestamps de 1970.
+
+    Strings explícitas, objetos date/datetime e valores numpy.datetime64
+    são aceitos. Valores ausentes são tratados posteriormente pela
+    validação do resultado convertido.
+    """
+
+    if pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(
+        values.dtype
+    ):
+        raise ValueError(
+            f"A coluna temporal '{date_column}' de '{context}' não pode conter "
+            "valores numéricos ou booleanos. Utilize datas ou timestamps explícitos."
+        )
+
+    if (
+        pd.api.types.is_object_dtype(values.dtype)
+        or pd.api.types.is_string_dtype(values.dtype)
+        or isinstance(values.dtype, pd.CategoricalDtype)
+    ):
+        allowed_types = (
+            str,
+            date,
+            datetime,
+            pd.Timestamp,
+            np.datetime64,
+        )
+
+        invalid_values = [
+            value
+            for value in values.dropna().tolist()
+            if not isinstance(value, allowed_types)
+        ]
+
+        if invalid_values:
+            observed_types = ", ".join(
+                sorted({type(value).__name__ for value in invalid_values})
+            )
+            raise ValueError(
+                f"A coluna temporal '{date_column}' de '{context}' contém valores "
+                f"que não representam datas explícitas: {observed_types}. "
+                "Utilize strings de data ou objetos date/datetime."
+            )
+
+    elif not pd.api.types.is_datetime64_any_dtype(values.dtype):
+        raise ValueError(
+            f"A coluna temporal '{date_column}' de '{context}' possui "
+            f"um tipo não suportado: {values.dtype}. "
+            "Utilize datas ou timestamps explícitos."
+        )
+
+
 def _normalize_dates(
     dataframe: pd.DataFrame,
     date_column: str,
@@ -62,9 +125,17 @@ def _normalize_dates(
     if date_column not in dataframe.columns:
         raise ValueError(f"A coluna temporal '{date_column}' não foi encontrada.")
 
+    values = dataframe[date_column]
+
+    _validate_datetime_input(
+        values,
+        date_column,
+        context,
+    )
+
     try:
         dates = pd.to_datetime(
-            dataframe[date_column],
+            values,
             errors="raise",
             format="mixed",
         )
@@ -179,18 +250,27 @@ def _validate_unique_city_dates(
 
 
 def _validate_timezone_match(
-    training_dates: pd.Series,
+    training_timezone: Any,
     prediction_dates: pd.Series,
 ) -> None:
-    """Verifica compatibilidade dos fusos horários."""
+    """Verifica a compatibilidade entre os fusos de treino e previsão.
 
-    train_timezone = training_dates.dt.tz
+    Exige que treinamento e previsão utilizem o mesmo padrão de fuso
+    horário. Isso impede que datas sejam interpretadas em calendários
+    locais diferentes durante a previsão.
+    """
+
     prediction_timezone = prediction_dates.dt.tz
 
-    if (train_timezone is None) != (prediction_timezone is None):
+    if (training_timezone is None) != (prediction_timezone is None):
         raise ValueError(
             "Treinamento e previsão devem utilizar o mesmo padrão de fuso horário."
         )
+
+    if training_timezone is not None and str(training_timezone) != str(
+        prediction_timezone
+    ):
+        raise ValueError("Treinamento e previsão devem utilizar o mesmo fuso horário.")
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +369,104 @@ class MeanRegressor:
 
 
 # ---------------------------------------------------------------------------
+# Regressão: mediana constante
+# ---------------------------------------------------------------------------
+
+
+class MedianRegressor:
+    """Regressor que prevê a mediana do alvo observado no treinamento.
+
+    Compatível com o fluxo básico de estimadores: fit(X, y) e predict(X).
+
+    O parâmetro X é utilizado para determinar a quantidade de previsões,
+    mas não influencia o valor previsto.
+
+    A mediana é menos sensível a valores extremos do que a média,
+    oferecendo uma referência robusta para métricas como MAE.
+    """
+
+    def __init__(self) -> None:
+        self.median_: float | None = None
+        self.n_features_in_: int | None = None
+        self.n_samples_seen_: int = 0
+
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+    ) -> MedianRegressor:
+        """Ajusta o baseline utilizando somente o target de treinamento."""
+
+        try:
+            sample_count = len(X)
+        except TypeError as exc:
+            raise TypeError("'X' deve ser uma coleção com número de linhas.") from exc
+
+        target = np.asarray(y)
+
+        if target.ndim != 1:
+            raise ValueError("'y' deve ser unidimensional.")
+
+        if sample_count != len(target):
+            raise ValueError("'X' e 'y' devem possuir o mesmo número de linhas.")
+
+        if len(target) == 0:
+            raise ValueError("'y' não pode estar vazio.")
+
+        if np.issubdtype(target.dtype, np.bool_):
+            raise TypeError("'y' não pode conter valores booleanos.")
+
+        try:
+            numeric_target = pd.to_numeric(
+                pd.Series(target),
+                errors="raise",
+            ).to_numpy(dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("'y' deve conter valores numéricos.") from exc
+
+        if not np.isfinite(numeric_target).all():
+            raise ValueError("'y' deve conter valores finitos e não nulos.")
+
+        if isinstance(X, pd.DataFrame):
+            self.n_features_in_ = X.shape[1]
+        elif isinstance(X, pd.Series):
+            self.n_features_in_ = 1
+        else:
+            features = np.asarray(X)
+
+            if features.ndim == 1:
+                self.n_features_in_ = 1
+            elif features.ndim == 2:
+                self.n_features_in_ = features.shape[1]
+            else:
+                raise ValueError("'X' deve ser unidimensional ou bidimensional.")
+
+        self.median_ = float(np.median(numeric_target))
+        self.n_samples_seen_ = len(numeric_target)
+
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Gera previsões constantes para as observações informadas."""
+
+        if self.median_ is None:
+            raise RuntimeError(
+                "O modelo ainda não foi ajustado. Execute fit(X, y) primeiro."
+            )
+
+        try:
+            sample_count = len(X)
+        except TypeError as exc:
+            raise TypeError("'X' deve ser uma coleção com número de linhas.") from exc
+
+        return np.full(
+            sample_count,
+            self.median_,
+            dtype=float,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Forecasting: média por cidade e dia da semana
 # ---------------------------------------------------------------------------
 
@@ -318,6 +496,7 @@ class CityWeekdayMeanBaseline:
 
         self.group_means_: dict[tuple[Hashable, int], float] | None = None
         self.global_mean_: float | None = None
+        self.training_timezone_: Any = None
         self.n_samples_seen_: int = 0
 
     def fit(
@@ -382,6 +561,7 @@ class CityWeekdayMeanBaseline:
         }
 
         self.global_mean_ = float(target.mean())
+        self.training_timezone_ = dates.dt.tz
         self.n_samples_seen_ = len(target)
 
         return self
@@ -417,6 +597,17 @@ class CityWeekdayMeanBaseline:
         cities = _normalize_city_values(
             dataframe,
             self.city_column,
+            "previsão",
+        )
+
+        _validate_timezone_match(
+            self.training_timezone_,
+            dates,
+        )
+
+        _validate_unique_city_dates(
+            cities,
+            dates,
             "previsão",
         )
 
@@ -580,10 +771,10 @@ class SeasonalNaiveBaseline:
             "previsão",
         )
 
-        if (dates.dt.tz is None) != (self.training_timezone_ is None):
-            raise ValueError(
-                "Treinamento e previsão devem utilizar o mesmo padrão de fuso horário."
-            )
+        _validate_timezone_match(
+            self.training_timezone_,
+            dates,
+        )
 
         if (dates <= self.training_max_date_).any():
             raise ValueError(
@@ -620,7 +811,11 @@ class SeasonalNaiveBaseline:
             city = city_values[position]
             current_date = pd.Timestamp(dates.iloc[position])
 
-            previous_date = current_date - pd.Timedelta(days=self.season_length_days)
+            # DateOffset preserva o dia do calendário e o horário local,
+            # inclusive quando há transição de horário de verão.
+            previous_date = current_date - pd.DateOffset(
+                days=self.season_length_days,
+            )
 
             previous_key = (city, previous_date)
             current_key = (city, current_date)
@@ -652,5 +847,6 @@ class SeasonalNaiveBaseline:
 __all__ = [
     "CityWeekdayMeanBaseline",
     "MeanRegressor",
+    "MedianRegressor",
     "SeasonalNaiveBaseline",
 ]

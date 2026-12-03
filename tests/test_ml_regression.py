@@ -281,12 +281,37 @@ def test_random_forest_uses_expected_default_configuration():
     assert model.random_state == 123
 
 
-def test_hist_gradient_boosting_uses_expected_defaults():
-    model = create_regression_model("hist_gradient_boosting")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hist_gradient_boosting",
+        "hist_gradient_boosting_gamma",
+        "hist_gradient_boosting_quantile",
+    ],
+)
+def test_hist_gradient_boosting_uses_expected_defaults(name):
+    model = create_regression_model(name)
 
     assert model.learning_rate == pytest.approx(0.05)
     assert model.max_iter == 300
     assert model.max_leaf_nodes == 31
+    assert model.early_stopping is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hist_gradient_boosting",
+        "hist_gradient_boosting_gamma",
+        "hist_gradient_boosting_quantile",
+    ],
+)
+def test_hist_gradient_boosting_can_enable_early_stopping_explicitly(name):
+    model = create_regression_model(
+        name,
+        model_params={"early_stopping": True},
+    )
+
     assert model.early_stopping is True
 
 
@@ -527,6 +552,28 @@ def test_default_suite_does_not_import_optional_boosters():
     assert not set(ADVANCED_REGRESSION_MODELS).intersection(suite)
 
 
+@pytest.mark.parametrize(
+    ("flag_name", "invalid_value"),
+    [
+        ("include_advanced", 1),
+        ("include_advanced", "yes"),
+        ("include_advanced", None),
+        ("include_experimental", 1),
+        ("include_experimental", "yes"),
+        ("include_experimental", None),
+    ],
+)
+def test_model_suite_rejects_non_boolean_include_flags(
+    flag_name,
+    invalid_value,
+):
+    with pytest.raises(TypeError, match=flag_name):
+        create_regression_model_suite(
+            n_jobs=1,
+            **{flag_name: invalid_value},
+        )
+
+
 # ---------------------------------------------------------------------------
 # Dependências opcionais
 # ---------------------------------------------------------------------------
@@ -612,6 +659,21 @@ def test_factory_rejects_invalid_random_state(invalid_random_state):
 
 
 @pytest.mark.parametrize(
+    "invalid_random_state",
+    [
+        -1,
+        2**32,
+    ],
+)
+def test_factory_rejects_random_state_out_of_range(invalid_random_state):
+    with pytest.raises(ValueError, match="random_state"):
+        create_regression_model(
+            "ridge",
+            random_state=invalid_random_state,
+        )
+
+
+@pytest.mark.parametrize(
     "invalid_n_jobs",
     [
         True,
@@ -663,11 +725,19 @@ def test_factory_rejects_non_string_parameter_keys():
         )
 
 
-def test_factory_rejects_empty_parameter_keys():
+@pytest.mark.parametrize(
+    "invalid_key",
+    [
+        "",
+        " ",
+        "\t",
+    ],
+)
+def test_factory_rejects_empty_parameter_keys(invalid_key):
     with pytest.raises(ValueError, match="chaves"):
         create_regression_model(
             "ridge",
-            model_params={"": 1},
+            model_params={invalid_key: 1},
         )
 
 

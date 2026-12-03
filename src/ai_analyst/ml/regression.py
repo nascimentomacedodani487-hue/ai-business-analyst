@@ -207,10 +207,14 @@ def _validate_factory_arguments(
     if not isinstance(name, str) or not name.strip():
         raise ValueError("'name' deve ser um texto não vazio.")
 
-    if random_state is not None and (
-        isinstance(random_state, bool) or not isinstance(random_state, int)
-    ):
-        raise TypeError("'random_state' deve ser um inteiro ou None.")
+    if random_state is not None:
+        if isinstance(random_state, bool) or not isinstance(random_state, int):
+            raise TypeError("'random_state' deve ser um inteiro ou None.")
+
+        if not 0 <= random_state < 2**32:
+            raise ValueError(
+                "'random_state' deve estar entre 0 e 4294967295 ou ser None."
+            )
 
     if isinstance(n_jobs, bool) or not isinstance(n_jobs, int):
         raise TypeError("'n_jobs' deve ser um inteiro.")
@@ -224,7 +228,7 @@ def _validate_factory_arguments(
     if not isinstance(model_params, Mapping):
         raise TypeError("'model_params' deve ser um mapeamento.")
 
-    if any(not isinstance(key, str) or not key for key in model_params):
+    if any(not isinstance(key, str) or not key.strip() for key in model_params):
         raise ValueError("As chaves de 'model_params' devem ser textos não vazios.")
 
     return dict(model_params)
@@ -328,7 +332,9 @@ def create_regression_model(
             "max_leaf_nodes": 31,
             "min_samples_leaf": 20,
             "l2_regularization": 1.0,
-            "early_stopping": True,
+            # Evita uma validação interna aleatória incompatível com
+            # a estratégia de avaliação temporal do subsistema.
+            "early_stopping": False,
             "random_state": random_state,
         }
 
@@ -489,9 +495,26 @@ def create_regression_model_suite(
     KNN, SVR, Decision Tree e Gradient Boosting tradicional são
     adicionados quando include_experimental=True.
 
+    Args:
+        random_state: Semente utilizada pelos modelos estocásticos.
+        n_jobs: Quantidade de processos ou threads.
+        include_advanced: Adiciona os boosters que dependem de pacotes opcionais.
+        include_experimental: Adiciona os modelos experimentais.
+
     Returns:
         Dicionário com o nome de cada modelo e seu estimador independente.
+
+    Raises:
+        TypeError: Se algum indicador de inclusão não for booleano.
+        ValueError: Se os parâmetros comuns da fábrica forem inválidos.
+        ImportError: Se um booster avançado depender de pacote não instalado.
     """
+
+    if not isinstance(include_advanced, bool):
+        raise TypeError("'include_advanced' deve ser booleano.")
+
+    if not isinstance(include_experimental, bool):
+        raise TypeError("'include_experimental' deve ser booleano.")
 
     model_names = list(DEFAULT_REGRESSION_MODELS)
 
