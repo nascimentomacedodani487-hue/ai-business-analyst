@@ -127,11 +127,11 @@ def test_runner_rolls_back_artifact_when_history_finalization_fails(
 
     original_finish_experiment = history.finish_experiment
 
-    def fail_completed_finalization(result):
+    def fail_completed_finalization(result, *args, **kwargs):
         if result.status is ExperimentStatus.COMPLETED:
             raise RuntimeError("Falha simulada na finalização do histórico.")
 
-        return original_finish_experiment(result)
+        return original_finish_experiment(result, *args, **kwargs)
 
     monkeypatch.setattr(
         history,

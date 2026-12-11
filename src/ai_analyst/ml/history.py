@@ -3,9 +3,10 @@
 Responsabilidades:
 - Registrar configurações reproduzíveis de experimentos.
 - Controlar o ciclo de vida das execuções.
-- Persistir métricas e informações de falhas.
+- Persistir métricas, explicabilidade e informações de falhas.
 - Consultar experimentos individuais ou em coleções filtradas.
 - Preservar configurações, features e hiperparâmetros em SQLite.
+- Registrar versão do modelo e linhagem entre experimentos.
 
 O histórico utiliza um banco SQLite independente do DuckDB original.
 
@@ -14,7 +15,7 @@ PENDING -> RUNNING -> COMPLETED
                      -> FAILED
                      -> CANCELLED
 
-Este módulo não realiza treinamento, avaliação ou persistência de modelos.
+Este módulo não realiza treinamento nem persistência de modelos.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from .explainability import MLExplainabilityReport
 from .schemas import (
     ExperimentStatus,
     FeatureDefinition,
@@ -42,13 +44,14 @@ from .serialization import json_safe
 
 DEFAULT_HISTORY_PATH = Path("data") / "ml" / "history.sqlite3"
 
-HISTORY_SCHEMA_VERSION = 1
+HISTORY_SCHEMA_VERSION = 2
 
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
 DEFAULT_TIMEOUT_SECONDS = 10.0
 
-_HISTORY_TABLE_COLUMNS = frozenset(
+# Estrutura exata do histórico na versão 1.
+_HISTORY_TABLE_COLUMNS_V1 = frozenset(
     {
         "experiment_id",
         "name",
@@ -69,6 +72,50 @@ _HISTORY_TABLE_COLUMNS = frozenset(
         "finished_at",
     }
 )
+
+# Estrutura atual:
+# - preserva todas as colunas anteriores;
+# - adiciona explainability_json.
+_HISTORY_TABLE_COLUMNS = _HISTORY_TABLE_COLUMNS_V1 | {
+    "explainability_json",
+}
+
+# Primeiro formato persistido:
+# - não possui dataset_version;
+# - não possui model_version;
+# - não possui parent_experiment_id.
+_LEGACY_CONFIG_FIELDS = frozenset(
+    {
+        "experiment_id",
+        "name",
+        "task_type",
+        "dataset_name",
+        "dataset_fingerprint",
+        "target",
+        "prediction_moment",
+        "features",
+        "algorithm",
+        "random_seed",
+        "generator_version",
+        "code_version",
+        "hyperparameters",
+        "allow_retrospective_features",
+    }
+)
+
+# Segundo formato persistido:
+# - possui dataset_version;
+# - ainda não possui os campos de linhagem.
+_INTERMEDIATE_CONFIG_FIELDS = _LEGACY_CONFIG_FIELDS | {"dataset_version"}
+
+# Formato atual:
+# - possui dataset_version;
+# - possui model_version;
+# - possui parent_experiment_id.
+_CURRENT_CONFIG_FIELDS = _INTERMEDIATE_CONFIG_FIELDS | {
+    "model_version",
+    "parent_experiment_id",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +212,47 @@ def _decode_json(value: str, field_name: str) -> Any:
         ) from exc
 
 
+def _encode_explainability(report: MLExplainabilityReport) -> str:
+    """Serializa um relatório de explicabilidade validado."""
+
+    if not isinstance(report, MLExplainabilityReport):
+        raise TypeError("'report' deve ser MLExplainabilityReport.")
+
+    return _encode_json(
+        report.to_dict(),
+        "explainability",
+    )
+
+
+def _decode_explainability(value: str) -> MLExplainabilityReport | None:
+    """Reconstrói um relatório e valida sua estrutura persistida.
+
+    O objeto vazio representa um registro sem explicabilidade. Esse
+    formato também é utilizado pelos registros anteriores à versão 2.
+    """
+
+    payload = _decode_json(
+        value,
+        "explainability_json",
+    )
+
+    if not isinstance(payload, Mapping):
+        raise HistoryIntegrityError(
+            "O campo 'explainability_json' deve representar um objeto JSON."
+        )
+
+    if not payload:
+        return None
+
+    try:
+        return MLExplainabilityReport.from_dict(payload)
+
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HistoryIntegrityError(
+            "O relatório de explicabilidade persistido é inválido."
+        ) from exc
+
+
 # ---------------------------------------------------------------------------
 # Contrato de serialização da configuração
 # ---------------------------------------------------------------------------
@@ -203,35 +291,55 @@ def _config_to_dict(config: MLExperimentConfig) -> dict[str, Any]:
             "hyperparameters",
         ),
         "allow_retrospective_features": config.allow_retrospective_features,
+        "dataset_version": config.dataset_version,
+        "model_version": config.model_version,
+        "parent_experiment_id": config.parent_experiment_id,
     }
 
 
 def _config_from_dict(data: Mapping[str, Any]) -> MLExperimentConfig:
-    """Reconstrói e valida uma configuração a partir do JSON."""
+    """Reconstrói e valida uma configuração a partir do JSON.
+
+    Aceita os três contratos persistidos:
+
+    - formato legado, sem dataset_version;
+    - formato intermediário, com dataset_version;
+    - formato atual, com dataset_version, model_version e
+      parent_experiment_id.
+
+    Registros antigos recebem None nos campos que ainda não existiam.
+    Nenhuma versão ou relação de linhagem é inferida a partir do
+    fingerprint ou do nome do dataset.
+    """
 
     if not isinstance(data, Mapping):
         raise HistoryIntegrityError("A configuração persistida não é um objeto JSON.")
 
-    expected_fields = {
-        "experiment_id",
-        "name",
-        "task_type",
-        "dataset_name",
-        "dataset_fingerprint",
-        "target",
-        "prediction_moment",
-        "features",
-        "algorithm",
-        "random_seed",
-        "generator_version",
-        "code_version",
-        "hyperparameters",
-        "allow_retrospective_features",
-    }
+    persisted_fields = set(data)
 
-    if set(data) != expected_fields:
+    if persisted_fields == _LEGACY_CONFIG_FIELDS:
+        dataset_version = None
+        model_version = None
+        parent_experiment_id = None
+
+    elif persisted_fields == _INTERMEDIATE_CONFIG_FIELDS:
+        dataset_version = data["dataset_version"]
+        model_version = None
+        parent_experiment_id = None
+
+    elif persisted_fields == _CURRENT_CONFIG_FIELDS:
+        dataset_version = data["dataset_version"]
+        model_version = data["model_version"]
+        parent_experiment_id = data["parent_experiment_id"]
+
+    else:
+        missing = _CURRENT_CONFIG_FIELDS.difference(persisted_fields)
+        unexpected = persisted_fields.difference(_CURRENT_CONFIG_FIELDS)
+
         raise HistoryIntegrityError(
-            "A estrutura da configuração persistida é incompatível."
+            "A estrutura da configuração persistida é incompatível. "
+            f"Campos ausentes: {sorted(missing)}. "
+            f"Campos inesperados: {sorted(unexpected)}."
         )
 
     if isinstance(data["features"], (str, bytes)) or not isinstance(
@@ -294,11 +402,62 @@ def _config_from_dict(data: Mapping[str, Any]) -> MLExperimentConfig:
             code_version=data["code_version"],
             hyperparameters=data["hyperparameters"],
             allow_retrospective_features=data["allow_retrospective_features"],
+            dataset_version=dataset_version,
+            model_version=model_version,
+            parent_experiment_id=parent_experiment_id,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise HistoryIntegrityError(
             "A configuração do experimento persistida é inválida."
         ) from exc
+
+
+def _validate_explainability_for_config(
+    report: MLExplainabilityReport,
+    config: MLExperimentConfig,
+) -> None:
+    """Valida a compatibilidade do relatório com a configuração de origem."""
+
+    if not isinstance(report, MLExplainabilityReport):
+        raise TypeError("'report' deve ser MLExplainabilityReport.")
+
+    if not isinstance(config, MLExperimentConfig):
+        raise TypeError("'config' deve ser MLExperimentConfig.")
+
+    if report.experiment_id != config.experiment_id:
+        raise ValueError("O identificador do relatório não corresponde ao experimento.")
+
+    if report.task_type is not config.task_type:
+        raise ValueError(
+            "O tipo de tarefa do relatório não corresponde à configuração."
+        )
+
+    provenance = report.provenance
+
+    if provenance is None:
+        return
+
+    if provenance.dataset_fingerprint != config.dataset_fingerprint:
+        raise ValueError(
+            "O fingerprint da proveniência não corresponde ao dataset do experimento."
+        )
+
+    provenance_fields = (
+        ("code_version", config.code_version),
+        ("generator_version", config.generator_version),
+        ("dataset_version", config.dataset_version),
+        ("model_version", config.model_version),
+        ("parent_experiment_id", config.parent_experiment_id),
+    )
+
+    for field_name, expected_value in provenance_fields:
+        actual_value = getattr(provenance, field_name)
+
+        if actual_value is not None and actual_value != expected_value:
+            raise ValueError(
+                f"A proveniência '{field_name}' não corresponde "
+                "à configuração do experimento."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +549,7 @@ class ExperimentHistoryRecord:
     updated_at: str
     started_at: str | None = None
     finished_at: str | None = None
+    explainability: MLExplainabilityReport | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.config, MLExperimentConfig):
@@ -402,6 +562,12 @@ class ExperimentHistoryRecord:
 
         if not isinstance(self.metrics, Mapping):
             raise TypeError("'metrics' deve ser um mapeamento.")
+
+        if self.explainability is not None:
+            _validate_explainability_for_config(
+                self.explainability,
+                self.config,
+            )
 
         # Reutiliza a validação centralizada do contrato de resultados.
         result = MLExperimentResult(
@@ -544,8 +710,8 @@ def _normalize_task_filter(
 class ExperimentHistoryStore:
     """Repositório SQLite de histórico e estados dos experimentos.
 
-    O banco mantém configurações e resultados em um armazenamento
-    independente dos artefatos e do DuckDB original.
+    O banco mantém configurações, resultados e explicabilidade em um
+    armazenamento independente dos artefatos e do DuckDB original.
 
     Cada operação abre uma conexão própria, executa uma transação
     e fecha a conexão ao terminar.
@@ -620,6 +786,8 @@ class ExperimentHistoryStore:
     def _validate_existing_schema(
         self,
         connection: sqlite3.Connection,
+        *,
+        expected_columns: frozenset[str] = _HISTORY_TABLE_COLUMNS,
     ) -> None:
         """Verifica se a tabela existente corresponde ao schema esperado."""
 
@@ -634,7 +802,8 @@ class ExperimentHistoryStore:
 
         if table is None:
             raise HistorySchemaError(
-                "O banco declara o schema atual, mas a tabela 'experiments' não existe."
+                "O banco declara um schema de histórico, mas "
+                "a tabela 'experiments' não existe."
             )
 
         columns = {
@@ -642,14 +811,19 @@ class ExperimentHistoryStore:
             for row in connection.execute("PRAGMA table_info(experiments)").fetchall()
         }
 
-        if columns != _HISTORY_TABLE_COLUMNS:
+        if columns != expected_columns:
             raise HistorySchemaError(
                 "A estrutura da tabela 'experiments' é incompatível "
-                "com a versão atual do histórico."
+                "com a versão declarada do histórico."
             )
 
     def _initialize(self) -> None:
-        """Cria o banco e valida sua versão de schema."""
+        """Cria o banco ou migra seu schema para a versão atual.
+
+        A migração da versão 1 para a 2 é executada na mesma transação
+        que adiciona a coluna de explicabilidade e atualiza user_version.
+        Se alguma operação falhar, as alterações são revertidas.
+        """
 
         self._path.parent.mkdir(
             parents=True,
@@ -658,6 +832,10 @@ class ExperimentHistoryStore:
 
         try:
             with self._connection() as connection:
+                # WAL é configurado antes do início explícito da transação.
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("BEGIN IMMEDIATE")
+
                 current_version = connection.execute("PRAGMA user_version").fetchone()[
                     0
                 ]
@@ -670,6 +848,7 @@ class ExperimentHistoryStore:
 
                 if current_version < 0 or current_version not in {
                     0,
+                    1,
                     HISTORY_SCHEMA_VERSION,
                 }:
                     raise HistorySchemaError(
@@ -693,10 +872,30 @@ class ExperimentHistoryStore:
                             "sem uma versão de schema reconhecida."
                         )
 
-                else:
-                    self._validate_existing_schema(connection)
+                elif current_version == 1:
+                    # Confirma a estrutura exata antes de executar a migração.
+                    self._validate_existing_schema(
+                        connection,
+                        expected_columns=_HISTORY_TABLE_COLUMNS_V1,
+                    )
 
-                connection.execute("PRAGMA journal_mode = WAL")
+                    connection.execute(
+                        """
+                        ALTER TABLE experiments
+                        ADD COLUMN explainability_json TEXT NOT NULL DEFAULT '{}'
+                        """
+                    )
+
+                    self._validate_existing_schema(
+                        connection,
+                        expected_columns=_HISTORY_TABLE_COLUMNS,
+                    )
+
+                else:
+                    self._validate_existing_schema(
+                        connection,
+                        expected_columns=_HISTORY_TABLE_COLUMNS,
+                    )
 
                 connection.execute(
                     """
@@ -721,6 +920,7 @@ class ExperimentHistoryStore:
                                 )
                             ),
                         metrics_json TEXT NOT NULL DEFAULT '{}',
+                        explainability_json TEXT NOT NULL DEFAULT '{}',
                         artifact_path TEXT,
                         error_message TEXT,
                         created_at TEXT NOT NULL,
@@ -755,17 +955,22 @@ class ExperimentHistoryStore:
                     """
                 )
 
-                if current_version == 0:
+                if current_version != HISTORY_SCHEMA_VERSION:
                     connection.execute(
                         f"PRAGMA user_version = {HISTORY_SCHEMA_VERSION}"
                     )
+
+                self._validate_existing_schema(
+                    connection,
+                    expected_columns=_HISTORY_TABLE_COLUMNS,
+                )
 
         except HistoryError:
             raise
 
         except sqlite3.Error as exc:
             raise HistoryError(
-                "Não foi possível inicializar o banco de histórico."
+                "Não foi possível inicializar ou migrar o banco de histórico."
             ) from exc
 
     def _record_from_row(
@@ -796,6 +1001,22 @@ class ExperimentHistoryStore:
                 "O identificador da configuração não corresponde "
                 "ao identificador do registro SQLite."
             )
+
+        explainability = _decode_explainability(
+            row["explainability_json"],
+        )
+
+        if explainability is not None:
+            try:
+                _validate_explainability_for_config(
+                    explainability,
+                    config,
+                )
+            except (TypeError, ValueError) as exc:
+                raise HistoryIntegrityError(
+                    "A explicabilidade persistida não corresponde "
+                    "à configuração do experimento."
+                ) from exc
 
         # As colunas redundantes permitem filtros SQL eficientes.
         # Elas precisam permanecer sincronizadas com config_json.
@@ -833,6 +1054,7 @@ class ExperimentHistoryStore:
                 updated_at=row["updated_at"],
                 started_at=row["started_at"],
                 finished_at=row["finished_at"],
+                explainability=explainability,
             )
 
         except (TypeError, ValueError) as exc:
@@ -874,6 +1096,7 @@ class ExperimentHistoryStore:
                         config_json,
                         status,
                         metrics_json,
+                        explainability_json,
                         artifact_path,
                         error_message,
                         created_at,
@@ -881,7 +1104,7 @@ class ExperimentHistoryStore:
                         started_at,
                         finished_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         config.experiment_id,
@@ -894,6 +1117,7 @@ class ExperimentHistoryStore:
                         config.algorithm,
                         config_json,
                         ExperimentStatus.PENDING.value,
+                        "{}",
                         "{}",
                         None,
                         None,
@@ -995,6 +1219,8 @@ class ExperimentHistoryStore:
     def finish_experiment(
         self,
         result: MLExperimentResult,
+        *,
+        explainability: MLExplainabilityReport | None = None,
     ) -> ExperimentHistoryRecord:
         """Finaliza um experimento em estado RUNNING.
 
@@ -1002,6 +1228,10 @@ class ExperimentHistoryStore:
         - COMPLETED
         - FAILED
         - CANCELLED
+
+        Um relatório opcional pode ser persistido na mesma transação
+        que finaliza o experimento. Quando informado, precisa pertencer
+        ao mesmo experimento e ser compatível com sua configuração.
         """
 
         if not isinstance(result, MLExperimentResult):
@@ -1018,21 +1248,60 @@ class ExperimentHistoryStore:
 
         normalized_id = _validate_experiment_id(result.experiment_id)
 
+        if explainability is not None and not isinstance(
+            explainability,
+            MLExplainabilityReport,
+        ):
+            raise TypeError("'explainability' deve ser MLExplainabilityReport ou None.")
+
         metrics_json = _encode_json(
             dict(result.metrics),
             "metrics",
+        )
+
+        explainability_json = (
+            _encode_explainability(explainability)
+            if explainability is not None
+            else "{}"
         )
 
         timestamp = _utc_now()
 
         try:
             with self._connection() as connection:
+                if explainability is not None:
+                    row = connection.execute(
+                        """
+                        SELECT config_json
+                        FROM experiments
+                        WHERE experiment_id = ?
+                          AND status = ?
+                        """,
+                        (
+                            normalized_id,
+                            ExperimentStatus.RUNNING.value,
+                        ),
+                    ).fetchone()
+
+                    if row is not None:
+                        config_data = _decode_json(
+                            row["config_json"],
+                            "config_json",
+                        )
+                        config = _config_from_dict(config_data)
+
+                        _validate_explainability_for_config(
+                            explainability,
+                            config,
+                        )
+
                 cursor = connection.execute(
                     """
                     UPDATE experiments
                     SET
                         status = ?,
                         metrics_json = ?,
+                        explainability_json = ?,
                         artifact_path = ?,
                         error_message = ?,
                         updated_at = ?,
@@ -1044,6 +1313,7 @@ class ExperimentHistoryStore:
                     (
                         result.status.value,
                         metrics_json,
+                        explainability_json,
                         result.artifact_path,
                         result.error_message,
                         timestamp,
@@ -1078,6 +1348,108 @@ class ExperimentHistoryStore:
 
         except sqlite3.Error as exc:
             raise HistoryError("Falha ao finalizar o experimento.") from exc
+
+        return self.get_experiment(normalized_id)
+
+    # -----------------------------------------------------------------------
+    # Persistência de explicabilidade
+    # -----------------------------------------------------------------------
+
+    def save_explainability(
+        self,
+        experiment_id: str,
+        report: MLExplainabilityReport,
+    ) -> ExperimentHistoryRecord:
+        """Salva ou substitui a explicabilidade de um experimento concluído.
+
+        O relatório precisa:
+        - corresponder ao identificador do experimento;
+        - utilizar o mesmo tipo de tarefa;
+        - respeitar a proveniência da configuração, quando informada.
+
+        A gravação e a atualização de updated_at ocorrem na mesma
+        transação SQLite.
+        """
+
+        normalized_id = _validate_experiment_id(experiment_id)
+
+        if not isinstance(report, MLExplainabilityReport):
+            raise TypeError("'report' deve ser MLExplainabilityReport.")
+
+        if report.experiment_id != normalized_id:
+            raise ValueError(
+                "O identificador do relatório não corresponde ao experimento."
+            )
+
+        explainability_json = _encode_explainability(report)
+        timestamp = _utc_now()
+
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    """
+                    SELECT
+                        config_json,
+                        status
+                    FROM experiments
+                    WHERE experiment_id = ?
+                    """,
+                    (normalized_id,),
+                ).fetchone()
+
+                if row is None:
+                    raise ExperimentNotFoundError(
+                        f"Experimento '{normalized_id}' não encontrado."
+                    )
+
+                if row["status"] != ExperimentStatus.COMPLETED.value:
+                    raise ExperimentStateError(
+                        "A explicabilidade só pode ser persistida "
+                        "em experimentos COMPLETED."
+                    )
+
+                config_data = _decode_json(
+                    row["config_json"],
+                    "config_json",
+                )
+                config = _config_from_dict(config_data)
+
+                _validate_explainability_for_config(
+                    report,
+                    config,
+                )
+
+                cursor = connection.execute(
+                    """
+                    UPDATE experiments
+                    SET
+                        explainability_json = ?,
+                        updated_at = ?
+                    WHERE
+                        experiment_id = ?
+                        AND status = ?
+                    """,
+                    (
+                        explainability_json,
+                        timestamp,
+                        normalized_id,
+                        ExperimentStatus.COMPLETED.value,
+                    ),
+                )
+
+                if cursor.rowcount == 0:
+                    raise ExperimentStateError(
+                        "O experimento deixou de estar COMPLETED "
+                        "durante a gravação da explicabilidade."
+                    )
+
+        except HistoryError:
+            raise
+
+        except sqlite3.Error as exc:
+            raise HistoryError(
+                "Falha ao salvar a explicabilidade do experimento."
+            ) from exc
 
         return self.get_experiment(normalized_id)
 

@@ -10,21 +10,22 @@ Responsabilidades:
 - Diagnosticar a calibração em cada janela e no holdout.
 - Calcular importância de features por permutação nas janelas de validação.
 - Diagnosticar a estabilidade da importância e dos rankings entre janelas.
+- Produzir diagnósticos estruturados de erros de classificação.
+- Registrar evidências, limitações e proveniência dos resultados.
+- Preservar metadados históricos utilizados pelos consumidores de artefatos.
 - Permitir perfis baseline e experimental de engenharia de features.
 - Avaliar uma única vez no holdout final.
-- Registrar métricas e configurações no histórico SQLite.
+- Registrar métricas e explicabilidade no histórico SQLite.
 - Persistir o pipeline final e seus metadados.
-
-Os thresholds ótimos individuais por janela são diagnósticos
-exploratórios. Não substituem o threshold global selecionado.
+- Registrar versão semântica e linhagem entre experimentos.
 
 A importância por permutação é calculada somente nas janelas de
 validação. Não é utilizada para selecionar o modelo, o threshold
 ou para modificar a avaliação final no holdout.
 
-O perfil experimental de cancelamentos adiciona features derivadas
-disponíveis em ORDER_CREATED. Seu uso é opcional e o baseline permanece
-como padrão.
+Os diagnósticos de classificação utilizam os rótulos previstos com
+o threshold já selecionado na validação. Não alteram o modelo, o
+threshold ou a avaliação final.
 
 O módulo não disponibiliza endpoints de inferência e não modifica
 o dataset original.
@@ -34,8 +35,10 @@ from __future__ import annotations
 
 import math
 import re
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -55,11 +58,27 @@ from ai_analyst.ml.classification import (
     get_classification_model_catalog,
 )
 from ai_analyst.ml.datasets import DeliveryDataset
+from ai_analyst.ml.diagnostics import build_classification_diagnostic
+from ai_analyst.ml.explainability import (
+    DiagnosticReport,
+    ExplainabilityLimitation,
+    ExplainabilityProvenance,
+    ExplanationEvidence,
+    FeatureImportanceExplanation,
+    FeatureImportanceRecord,
+    MLExplainabilityReport,
+    ModelCandidateScore,
+    ModelSelectionExplanation,
+    SelectionDirection,
+)
 from ai_analyst.ml.features import (
     build_delivery_feature_frame,
     get_delivery_feature_definitions,
 )
-from ai_analyst.ml.history import ExperimentHistoryStore
+from ai_analyst.ml.history import (
+    ExperimentHistoryStore,
+    ExperimentNotFoundError,
+)
 from ai_analyst.ml.metrics import (
     calculate_calibration_curve,
     calculate_classification_metrics,
@@ -101,7 +120,6 @@ __all__ = [
 # Configuração metodológica
 # ---------------------------------------------------------------------------
 
-
 TIME_COLUMN = "__ml_split_timestamp__"
 TARGET_COLUMN = "is_canceled"
 
@@ -121,16 +139,9 @@ DEFAULT_VALIDATION_WINDOWS = (
 DEFAULT_HOLDOUT_START = "2025-11-01"
 DEFAULT_HOLDOUT_END = "2025-12-31"
 
-# Perfis de features registrados no histórico e nos metadados dos artefatos.
 BASELINE_FEATURE_PROFILE = "baseline"
 CANCELLATION_FEATURE_PROFILE = "cancellation_engineered"
 
-# A grade anterior começava em 0.05. Como o melhor threshold observado
-# atingiu esse limite, ampliamos a busca para cobrir todo o intervalo
-# [0, 1], com resolução de 0.001.
-#
-# Esta grade continua sendo aplicada exclusivamente às previsões de
-# validação. O holdout não participa da seleção.
 DEFAULT_THRESHOLD_CANDIDATES = tuple(
     float(value)
     for value in np.round(
@@ -144,14 +155,11 @@ CALIBRATION_BINNING_STRATEGY = "uniform"
 
 THRESHOLD_SELECTION_STRATEGY = "global_validation_oof_f1"
 THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY = "per_window_best_f1_exploratory"
-
 THRESHOLD_TIE_BREAK_STRATEGY = "closest_to_0.5_then_lower"
 
 DEFAULT_PERMUTATION_IMPORTANCE_REPEATS = 10
 PERMUTATION_IMPORTANCE_METHOD = "permutation"
 PERMUTATION_IMPORTANCE_SCORING = "average_precision"
-
-EXPERIMENT_CODE_VERSION = "0.1.0"
 
 # Fallback de compatibilidade para manifestos v1 que não registram
 # generator_version nos metadados do DatasetMetadata.
@@ -167,6 +175,192 @@ _EXPERIMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 class ClassificationExperimentError(RuntimeError):
     """Erro durante a preparação ou execução de um experimento de classificação."""
+
+
+# ---------------------------------------------------------------------------
+# Identificação e versionamento do código
+# ---------------------------------------------------------------------------
+
+
+def _resolve_code_version() -> str | None:
+    """Obtém a revisão Git responsável pela execução.
+
+    Retorna o hash curto do commit atual. Quando existem alterações
+    locais, acrescenta o sufixo '-dirty'.
+
+    Retorna None quando o módulo não está dentro de um checkout Git
+    acessível ou quando o comando Git não pode ser executado.
+    """
+
+    repository_root = Path(__file__).resolve().parents[3]
+
+    try:
+        revision_result = subprocess.run(
+            [
+                "git",
+                "rev-parse",
+                "--short=12",
+                "HEAD",
+            ],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+        revision = revision_result.stdout.strip()
+
+        if not revision:
+            return None
+
+        status_result = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+        if status_result.stdout.strip():
+            return f"{revision}-dirty"
+
+        return revision
+
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Utilitários de linhagem
+# ---------------------------------------------------------------------------
+
+
+def _validate_parent_lineage(
+    history_store: ExperimentHistoryStore,
+    artifact_store: ArtifactStore,
+    child_config: MLExperimentConfig,
+) -> None:
+    """Valida a existência e a compatibilidade do experimento pai."""
+
+    parent_id = child_config.parent_experiment_id
+
+    if parent_id is None:
+        return
+
+    if parent_id == child_config.experiment_id:
+        raise ValueError("'parent_experiment_id' não pode ser igual a 'experiment_id'.")
+
+    try:
+        parent_record = history_store.get_experiment(parent_id)
+
+    except ExperimentNotFoundError as exc:
+        raise ValueError(
+            f"O experimento pai '{parent_id}' não existe no histórico."
+        ) from exc
+
+    if parent_record.status is not ExperimentStatus.COMPLETED:
+        raise ValueError(
+            "O experimento pai precisa estar no estado COMPLETED. "
+            f"Estado encontrado: '{parent_record.status.value}'."
+        )
+
+    parent_config = parent_record.config
+
+    compatibility_fields = (
+        ("task_type", parent_config.task_type, child_config.task_type),
+        ("dataset_name", parent_config.dataset_name, child_config.dataset_name),
+        (
+            "dataset_fingerprint",
+            parent_config.dataset_fingerprint,
+            child_config.dataset_fingerprint,
+        ),
+        ("target", parent_config.target, child_config.target),
+        (
+            "prediction_moment",
+            parent_config.prediction_moment,
+            child_config.prediction_moment,
+        ),
+    )
+
+    for field_name, parent_value, child_value in compatibility_fields:
+        if parent_value != child_value:
+            raise ValueError(
+                f"O experimento pai possui '{field_name}' incompatível "
+                "com o experimento filho."
+            )
+
+    if (
+        parent_config.dataset_version is not None
+        and child_config.dataset_version is not None
+        and parent_config.dataset_version != child_config.dataset_version
+    ):
+        raise ValueError(
+            "O experimento pai possui 'dataset_version' incompatível "
+            "com o experimento filho."
+        )
+
+    if not parent_record.artifact_path:
+        raise ValueError(
+            "O experimento pai não possui referência de artefato no histórico."
+        )
+
+    parent_metadata = artifact_store.verify(parent_id)
+
+    metadata_compatibility = (
+        (
+            "experiment_id",
+            parent_metadata.experiment_id,
+            parent_config.experiment_id,
+        ),
+        (
+            "task_type",
+            parent_metadata.task_type,
+            parent_config.task_type.value,
+        ),
+        (
+            "dataset_name",
+            parent_metadata.dataset_name,
+            parent_config.dataset_name,
+        ),
+        (
+            "dataset_fingerprint",
+            parent_metadata.dataset_fingerprint,
+            parent_config.dataset_fingerprint,
+        ),
+        (
+            "model_version",
+            parent_metadata.model_version,
+            parent_config.model_version,
+        ),
+        (
+            "parent_experiment_id",
+            parent_metadata.parent_experiment_id,
+            parent_config.parent_experiment_id,
+        ),
+    )
+
+    for field_name, metadata_value, history_value in metadata_compatibility:
+        if metadata_value != history_value:
+            raise ValueError(
+                f"O metadado '{field_name}' do artefato pai não corresponde "
+                "à configuração registrada no histórico."
+            )
+
+    if (
+        parent_config.dataset_version is not None
+        and parent_metadata.dataset_version != parent_config.dataset_version
+    ):
+        raise ValueError(
+            "A versão do dataset no artefato pai não corresponde "
+            "à versão registrada no histórico."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +424,7 @@ def _normalize_day(value: Any, field_name: str) -> str:
 
     try:
         timestamp = pd.Timestamp(value)
+
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"'{field_name}' deve representar uma data válida.") from exc
 
@@ -327,7 +522,10 @@ def _validate_threshold_candidates(
 ) -> tuple[float, ...]:
     """Valida os thresholds que podem ser escolhidos na validação."""
 
-    if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence):
+    if isinstance(candidates, (str, bytes)) or not isinstance(
+        candidates,
+        Sequence,
+    ):
         raise ValueError("'threshold_candidates' deve ser uma sequência de números.")
 
     if not candidates:
@@ -339,7 +537,10 @@ def _validate_threshold_candidates(
         if isinstance(candidate, (bool, np.bool_)):
             raise ValueError("Os candidatos de threshold não podem ser booleanos.")
 
-        if not isinstance(candidate, (int, float, np.integer, np.floating)):
+        if not isinstance(
+            candidate,
+            (int, float, np.integer, np.floating),
+        ):
             raise ValueError("Os candidatos de threshold devem ser numéricos.")
 
         threshold = float(candidate)
@@ -381,8 +582,15 @@ def _normalize_windows(
         ):
             raise ValueError(f"A janela de validação {index} deve conter início e fim.")
 
-        start = _normalize_day(window[0], f"validation_windows[{index}].start")
-        end = _normalize_day(window[1], f"validation_windows[{index}].end")
+        start = _normalize_day(
+            window[0],
+            f"validation_windows[{index}].start",
+        )
+
+        end = _normalize_day(
+            window[1],
+            f"validation_windows[{index}].end",
+        )
 
         if start > end:
             raise ValueError(
@@ -461,9 +669,6 @@ def _validate_model_names(
             f"Modelo(s) desconhecido(s): {', '.join(sorted(unknown_names))}."
         )
 
-    # O SVC é intencionalmente construído sem probability=True.
-    # Sua decision_function não substitui probabilidades calibradas
-    # exigidas pelo protocolo de avaliação deste executor.
     unsupported_models = {"svc"}.intersection(normalized)
 
     if unsupported_models:
@@ -566,7 +771,13 @@ class ClassificationCalibrationCurve:
         normalized_means: list[float | None] = []
         normalized_observed: list[float | None] = []
 
-        for index, (lower, upper, mean_probability, observed_rate, count) in enumerate(
+        for index, (
+            lower,
+            upper,
+            mean_probability,
+            observed_rate,
+            count,
+        ) in enumerate(
             zip(
                 lower_bounds,
                 upper_bounds,
@@ -623,30 +834,25 @@ class ClassificationCalibrationCurve:
 
         object.__setattr__(self, "bin_lower_bounds", lower_bounds)
         object.__setattr__(self, "bin_upper_bounds", upper_bounds)
+
         object.__setattr__(
             self,
             "mean_predicted_probability",
             tuple(normalized_means),
         )
+
         object.__setattr__(
             self,
             "observed_positive_rate",
             tuple(normalized_observed),
         )
+
         object.__setattr__(self, "sample_count", normalized_counts)
 
 
 @dataclass(frozen=True, slots=True)
 class ClassificationThresholdWindowDiagnostic:
-    """Diagnóstico de threshold aplicado a uma janela de validação.
-
-    selected_threshold_metrics descreve o desempenho do threshold global
-    escolhido com todas as previsões de validação.
-
-    window_optimal_threshold e window_optimal_metrics descrevem o melhor
-    threshold encontrado isoladamente naquela janela. São diagnósticos
-    exploratórios e não substituem o threshold global do experimento.
-    """
+    """Diagnóstico de threshold aplicado a uma janela de validação."""
 
     test_start: str
     test_end: str
@@ -658,8 +864,18 @@ class ClassificationThresholdWindowDiagnostic:
     window_optimal_metrics: Mapping[str, float | int | None]
 
     def __post_init__(self) -> None:
-        if self.sample_count <= 0:
+        if isinstance(self.sample_count, (bool, np.bool_)) or not isinstance(
+            self.sample_count,
+            (int, np.integer),
+        ):
+            raise TypeError("'sample_count' deve ser um inteiro.")
+
+        normalized_count = int(self.sample_count)
+
+        if normalized_count <= 0:
             raise ValueError("'sample_count' deve ser positivo.")
+
+        object.__setattr__(self, "sample_count", normalized_count)
 
         actual_rate = float(self.actual_positive_rate)
 
@@ -684,11 +900,13 @@ class ClassificationThresholdWindowDiagnostic:
             object.__setattr__(self, name, normalized_threshold)
 
         object.__setattr__(self, "actual_positive_rate", actual_rate)
+
         object.__setattr__(
             self,
             "selected_threshold_metrics",
             _immutable_metrics(self.selected_threshold_metrics),
         )
+
         object.__setattr__(
             self,
             "window_optimal_metrics",
@@ -915,9 +1133,16 @@ class ClassificationWindowResult:
     calibration_curve: ClassificationCalibrationCurve
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "metrics", _immutable_metrics(self.metrics))
+        object.__setattr__(
+            self,
+            "metrics",
+            _immutable_metrics(self.metrics),
+        )
 
-        if not isinstance(self.calibration_curve, ClassificationCalibrationCurve):
+        if not isinstance(
+            self.calibration_curve,
+            ClassificationCalibrationCurve,
+        ):
             raise TypeError(
                 "'calibration_curve' deve ser uma ClassificationCalibrationCurve."
             )
@@ -956,9 +1181,16 @@ class ClassificationHoldoutResult:
     calibration_curve: ClassificationCalibrationCurve
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "metrics", _immutable_metrics(self.metrics))
+        object.__setattr__(
+            self,
+            "metrics",
+            _immutable_metrics(self.metrics),
+        )
 
-        if not isinstance(self.calibration_curve, ClassificationCalibrationCurve):
+        if not isinstance(
+            self.calibration_curve,
+            ClassificationCalibrationCurve,
+        ):
             raise TypeError(
                 "'calibration_curve' deve ser uma ClassificationCalibrationCurve."
             )
@@ -988,34 +1220,47 @@ class ClassificationExperimentReport:
     feature_importance_scoring: str
     feature_importance_repeats: int
     feature_importance_random_seed: int
-    feature_importance_by_window: tuple[ClassificationWindowFeatureImportance, ...]
-    feature_importance_stability: tuple[ClassificationFeatureImportanceStability, ...]
+    feature_importance_by_window: tuple[
+        ClassificationWindowFeatureImportance,
+        ...,
+    ]
+    feature_importance_stability: tuple[
+        ClassificationFeatureImportanceStability,
+        ...,
+    ]
     holdout: ClassificationHoldoutResult
     artifact_path: str
+    diagnostics: tuple[DiagnosticReport, ...] = ()
+    explainability: MLExplainabilityReport | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "feature_names", tuple(self.feature_names))
         object.__setattr__(self, "model_results", tuple(self.model_results))
+
         object.__setattr__(
             self,
             "validation_metrics",
             _immutable_metrics(self.validation_metrics),
         )
+
         object.__setattr__(
             self,
             "threshold_window_diagnostics",
             tuple(self.threshold_window_diagnostics),
         )
+
         object.__setattr__(
             self,
             "threshold_stability_metrics",
             _immutable_metrics(self.threshold_stability_metrics),
         )
+
         object.__setattr__(
             self,
             "feature_importance_by_window",
             tuple(self.feature_importance_by_window),
         )
+
         object.__setattr__(
             self,
             "feature_importance_stability",
@@ -1052,6 +1297,7 @@ class ClassificationExperimentReport:
         normalized_repeats = _validate_permutation_repeats(
             self.feature_importance_repeats
         )
+
         normalized_seed = _validate_random_seed(self.feature_importance_random_seed)
 
         object.__setattr__(
@@ -1059,6 +1305,7 @@ class ClassificationExperimentReport:
             "feature_importance_repeats",
             normalized_repeats,
         )
+
         object.__setattr__(
             self,
             "feature_importance_random_seed",
@@ -1110,6 +1357,42 @@ class ClassificationExperimentReport:
                 "às features do relatório."
             )
 
+        diagnostics = tuple(self.diagnostics)
+
+        if any(not isinstance(item, DiagnosticReport) for item in diagnostics):
+            raise TypeError(
+                "Todos os elementos de 'diagnostics' devem ser DiagnosticReport."
+            )
+
+        diagnostic_ids = [item.diagnostic_id for item in diagnostics]
+
+        if len(diagnostic_ids) != len(set(diagnostic_ids)):
+            raise ValueError("Os diagnósticos não podem possuir IDs duplicados.")
+
+        object.__setattr__(self, "diagnostics", diagnostics)
+
+        if self.explainability is not None:
+            if not isinstance(self.explainability, MLExplainabilityReport):
+                raise TypeError(
+                    "'explainability' deve ser MLExplainabilityReport ou None."
+                )
+
+            if self.explainability.experiment_id != self.experiment_id:
+                raise ValueError(
+                    "O identificador da explicabilidade não corresponde ao experimento."
+                )
+
+            if self.explainability.task_type is not MLTaskType.CLASSIFICATION:
+                raise ValueError(
+                    "A explicabilidade deve representar uma tarefa de classificação."
+                )
+
+            if self.explainability.diagnostics != diagnostics:
+                raise ValueError(
+                    "Os diagnósticos do relatório não correspondem "
+                    "à explicabilidade consolidada."
+                )
+
 
 # ---------------------------------------------------------------------------
 # Preparação supervisionada
@@ -1121,17 +1404,7 @@ def _build_supervised_dataset(
     *,
     include_cancellation_features: bool = False,
 ) -> tuple[pd.DataFrame, tuple[str, ...], tuple[FeatureDefinition, ...]]:
-    """Constrói X, y e metadados temporais sem utilizar features futuras.
-
-    O perfil baseline permanece como padrão.
-
-    Quando include_cancellation_features=True, acrescenta as cinco
-    features derivadas do perfil experimental de cancelamentos.
-
-    EXCLUDED_FEATURES continua sendo aplicado aos dois perfis. Assim,
-    features cuja disponibilidade histórica não foi comprovada não
-    entram na matriz preditora.
-    """
+    """Constrói X, y e metadados temporais sem utilizar features futuras."""
 
     if not isinstance(dataset, DeliveryDataset):
         raise TypeError("'dataset' deve ser um DeliveryDataset.")
@@ -1246,7 +1519,6 @@ def _validate_binary_partition(
     """Exige as duas classes e retorna sua distribuição."""
 
     values = target.to_numpy()
-
     unique_values = set(np.unique(values).tolist())
 
     if unique_values != {0, 1}:
@@ -1324,7 +1596,11 @@ def _positive_class_probabilities(
             "O classificador selecionado não implementa predict_proba."
         )
 
-    probabilities = np.asarray(model.predict_proba(X), dtype=np.float64)
+    probabilities = np.asarray(
+        model.predict_proba(X),
+        dtype=np.float64,
+    )
+
     classes = np.asarray(model.classes_)
 
     positive_indices = np.flatnonzero(classes == 1)
@@ -1410,7 +1686,7 @@ def _calculate_threshold_operating_metrics(
         "specificity": metrics["specificity"],
         "f1": metrics["f1"],
         "predicted_positive_count": predicted_positive_count,
-        "predicted_positive_rate": predicted_positive_count / len(predictions),
+        "predicted_positive_rate": (predicted_positive_count / len(predictions)),
     }
 
 
@@ -1440,6 +1716,533 @@ def _build_calibration_curve(
 
 
 # ---------------------------------------------------------------------------
+# Diagnósticos estruturados de classificação
+# ---------------------------------------------------------------------------
+
+
+def _normalize_city_labels(dataframe: pd.DataFrame) -> list[str]:
+    """Converte cidades em rótulos textuais sem perder observações ausentes."""
+
+    if "city" not in dataframe.columns:
+        raise ClassificationExperimentError(
+            "A partição não possui a coluna city para segmentação."
+        )
+
+    normalized = dataframe["city"].astype("string").fillna("__missing__").str.strip()
+
+    normalized = normalized.replace("", "__missing__")
+
+    return normalized.tolist()
+
+
+def _build_classification_diagnostics(
+    *,
+    experiment_id: str,
+    validation_targets: np.ndarray,
+    validation_probabilities: np.ndarray,
+    validation_splits: tuple[TemporalSplit, ...],
+    validation_windows: tuple[ClassificationWindowResult, ...],
+    holdout_targets: pd.Series,
+    holdout_probabilities: np.ndarray,
+    holdout_dataframe: pd.DataFrame,
+    feature_names: tuple[str, ...],
+    selected_threshold: float,
+) -> tuple[DiagnosticReport, ...]:
+    """Cria diagnósticos de erros para validação e holdout."""
+
+    if len(validation_splits) != len(validation_windows):
+        raise ClassificationExperimentError(
+            "As partições e os resultados temporais não possuem "
+            "a mesma quantidade de janelas."
+        )
+
+    validation_predictions = predict_labels_from_probabilities(
+        validation_probabilities,
+        threshold=selected_threshold,
+        positive_label=1,
+        negative_label=0,
+    )
+
+    validation_segments: dict[str, list[str]] = {
+        "validation_window": [],
+    }
+
+    include_city = "city" in feature_names and all(
+        "city" in split.test.columns for split in validation_splits
+    )
+
+    if include_city:
+        validation_segments["city"] = []
+
+    for split, window in zip(
+        validation_splits,
+        validation_windows,
+        strict=True,
+    ):
+        sample_count = len(split.test)
+        window_label = f"{window.test_start}/{window.test_end}"
+
+        validation_segments["validation_window"].extend([window_label] * sample_count)
+
+        if include_city:
+            validation_segments["city"].extend(_normalize_city_labels(split.test))
+
+    if len(validation_predictions) != len(validation_targets):
+        raise ClassificationExperimentError(
+            "As previsões de validação não correspondem aos targets agregados."
+        )
+
+    validation_diagnostic = build_classification_diagnostic(
+        y_true=validation_targets,
+        y_pred=validation_predictions,
+        positive_label=1,
+        diagnostic_id=f"classification-validation-{experiment_id}",
+        segments=validation_segments,
+    )
+
+    holdout_predictions = predict_labels_from_probabilities(
+        holdout_probabilities,
+        threshold=selected_threshold,
+        positive_label=1,
+        negative_label=0,
+    )
+
+    holdout_segments: dict[str, list[str]] = {}
+
+    if "city" in feature_names and "city" in holdout_dataframe.columns:
+        holdout_segments["city"] = _normalize_city_labels(holdout_dataframe)
+
+    holdout_diagnostic = build_classification_diagnostic(
+        y_true=holdout_targets.to_numpy(copy=True),
+        y_pred=holdout_predictions,
+        positive_label=1,
+        diagnostic_id=f"classification-holdout-{experiment_id}",
+        segments=holdout_segments,
+    )
+
+    return (
+        validation_diagnostic,
+        holdout_diagnostic,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Explainability: seleção, importância, evidências e limitações
+# ---------------------------------------------------------------------------
+
+
+def _build_model_selection_explanation(
+    model_results: tuple[ClassificationModelResult, ...],
+    *,
+    selected_model: str,
+) -> ModelSelectionExplanation:
+    """Converte a comparação de modelos em uma explicação quantitativa."""
+
+    indexed_results = list(enumerate(model_results))
+
+    ranked_results = sorted(
+        indexed_results,
+        key=lambda item: (
+            -item[1].mean_average_precision,
+            item[0],
+        ),
+    )
+
+    candidates: list[ModelCandidateScore] = []
+    selected_score: float | None = None
+
+    for rank, (_, model_result) in enumerate(
+        ranked_results,
+        start=1,
+    ):
+        window_scores = {
+            f"{window.test_start}/{window.test_end}": float(
+                window.metrics["average_precision"]
+            )
+            for window in model_result.windows
+        }
+
+        candidates.append(
+            ModelCandidateScore(
+                model_name=model_result.model_name,
+                score=float(model_result.mean_average_precision),
+                rank=rank,
+                window_scores=window_scores,
+                sample_count=sum(window.test_count for window in model_result.windows),
+            )
+        )
+
+        if model_result.model_name == selected_model:
+            selected_score = float(model_result.mean_average_precision)
+
+    if selected_score is None:
+        raise ClassificationExperimentError(
+            "O modelo selecionado não foi encontrado na comparação."
+        )
+
+    return ModelSelectionExplanation(
+        selected_model=selected_model,
+        metric_name="average_precision",
+        direction=SelectionDirection.MAXIMIZE,
+        selection_rule=(
+            "Maior Average Precision média nas janelas temporais de validação. "
+            "Empates preservam a ordem original dos modelos."
+        ),
+        selected_score=selected_score,
+        rationale=(
+            "O modelo foi selecionado pela média da Average Precision "
+            "calculada exclusivamente nas janelas de validação."
+        ),
+        candidates=tuple(candidates),
+        window_count=len(model_results[0].windows),
+    )
+
+
+def _build_feature_importance_explanation(
+    feature_importance_by_window: tuple[
+        ClassificationWindowFeatureImportance,
+        ...,
+    ],
+    feature_importance_stability: tuple[
+        ClassificationFeatureImportanceStability,
+        ...,
+    ],
+    *,
+    permutation_repeats: int,
+    random_seed: int,
+) -> FeatureImportanceExplanation:
+    """Consolida importâncias por janela e taxas de estabilidade."""
+
+    if not feature_importance_by_window:
+        raise ClassificationExperimentError(
+            "Não existem janelas de importância para explicar."
+        )
+
+    window_maps = [
+        {feature.feature_name: feature for feature in window.features}
+        for window in feature_importance_by_window
+    ]
+
+    records: list[FeatureImportanceRecord] = []
+
+    for stability in feature_importance_stability:
+        window_importance: dict[str, float] = {}
+        repeat_values: list[float] = []
+
+        for window, window_map in zip(
+            feature_importance_by_window,
+            window_maps,
+            strict=True,
+        ):
+            item = window_map.get(stability.feature_name)
+
+            if item is None:
+                raise ClassificationExperimentError(
+                    "Uma feature não foi encontrada em uma das janelas de importância."
+                )
+
+            window_key = f"{window.test_start}/{window.test_end}"
+
+            if window_key in window_importance:
+                raise ClassificationExperimentError(
+                    f"A chave temporal de importância '{window_key}' está duplicada."
+                )
+
+            window_importance[window_key] = item.mean_importance
+            repeat_values.extend(item.repeat_importances)
+
+        if not repeat_values:
+            raise ClassificationExperimentError(
+                f"Não existem repetições para '{stability.feature_name}'."
+            )
+
+        positive_repeat_rate = float(
+            np.mean(np.asarray(repeat_values, dtype=np.float64) > 0.0)
+        )
+
+        positive_window_rate = stability.positive_windows / stability.window_count
+
+        records.append(
+            FeatureImportanceRecord(
+                feature_name=stability.feature_name,
+                mean_importance=stability.mean_importance,
+                standard_deviation=stability.std_importance,
+                positive_repeat_rate=positive_repeat_rate,
+                positive_window_rate=positive_window_rate,
+                mean_rank=stability.mean_rank,
+                rank_standard_deviation=stability.rank_std,
+                window_importance=window_importance,
+            )
+        )
+
+    return FeatureImportanceExplanation(
+        method=PERMUTATION_IMPORTANCE_METHOD,
+        scoring=PERMUTATION_IMPORTANCE_SCORING,
+        evaluated_on="validation_windows",
+        features=tuple(records),
+        repeats=permutation_repeats,
+        random_seed=random_seed,
+        interpretation=(
+            "A importância representa a alteração da Average Precision "
+            "após a permutação de uma feature. O desvio padrão representa "
+            "a variação da importância média entre janelas de validação; "
+            "as taxas positivas resumem as repetições e janelas com "
+            "importância superior a zero. Importância não representa "
+            "efeito causal."
+        ),
+    )
+
+
+def _append_metric_evidence(
+    evidence: list[ExplanationEvidence],
+    metrics: Mapping[str, float | int | None],
+    *,
+    split: str,
+    sample_count: int,
+    metric_names: tuple[str, ...],
+) -> None:
+    """Adiciona evidências numéricas disponíveis sem inventar métricas."""
+
+    for metric_name in metric_names:
+        value = metrics.get(metric_name)
+
+        if value is None:
+            continue
+
+        if isinstance(value, bool) or not isinstance(
+            value,
+            (int, float, np.integer, np.floating),
+        ):
+            continue
+
+        numeric_value = float(value)
+
+        if not math.isfinite(numeric_value):
+            continue
+
+        evidence.append(
+            ExplanationEvidence(
+                evidence_id=f"{split}-{metric_name}",
+                metric_name=metric_name,
+                value=numeric_value,
+                description=f"{metric_name} calculada na partição '{split}'.",
+                source="classification_runner",
+                split=split,
+                sample_count=sample_count,
+            )
+        )
+
+
+def _build_classification_explainability_report(
+    *,
+    config: MLExperimentConfig,
+    model_results: tuple[ClassificationModelResult, ...],
+    selected_model: str,
+    selected_threshold: float,
+    threshold_stability_metrics: Mapping[str, float | int | None],
+    feature_importance_by_window: tuple[
+        ClassificationWindowFeatureImportance,
+        ...,
+    ],
+    feature_importance_stability: tuple[
+        ClassificationFeatureImportanceStability,
+        ...,
+    ],
+    diagnostics: tuple[DiagnosticReport, ...],
+    validation_metrics: Mapping[str, float | int | None],
+    holdout_metrics: Mapping[str, float | int | None],
+    validation_sample_count: int,
+    holdout_sample_count: int,
+    permutation_repeats: int,
+    random_seed: int,
+    artifact_path: str,
+    artifact_metadata: Any,
+) -> MLExplainabilityReport:
+    """Cria o relatório consolidado de explicabilidade da classificação."""
+
+    selection = _build_model_selection_explanation(
+        model_results,
+        selected_model=selected_model,
+    )
+
+    feature_importance = _build_feature_importance_explanation(
+        feature_importance_by_window,
+        feature_importance_stability,
+        permutation_repeats=permutation_repeats,
+        random_seed=random_seed,
+    )
+
+    evidence: list[ExplanationEvidence] = []
+
+    primary_metrics = (
+        "average_precision",
+        "roc_auc",
+        "f1",
+        "precision",
+        "recall",
+        "specificity",
+        "brier_score",
+        "log_loss",
+        "expected_calibration_error",
+        "maximum_calibration_error",
+    )
+
+    _append_metric_evidence(
+        evidence,
+        validation_metrics,
+        split="validation",
+        sample_count=validation_sample_count,
+        metric_names=primary_metrics,
+    )
+
+    _append_metric_evidence(
+        evidence,
+        holdout_metrics,
+        split="holdout",
+        sample_count=holdout_sample_count,
+        metric_names=primary_metrics,
+    )
+
+    evidence.append(
+        ExplanationEvidence(
+            evidence_id="validation-selected-threshold",
+            metric_name="selected_threshold",
+            value=float(selected_threshold),
+            description=(
+                "Threshold selecionado pela maximização de F1 "
+                "nas previsões agregadas das janelas de validação."
+            ),
+            source="classification_runner",
+            split="validation",
+            sample_count=validation_sample_count,
+        )
+    )
+
+    for metric_name in (
+        "window_optimal_threshold_mean",
+        "window_optimal_threshold_std",
+        "window_optimal_threshold_range",
+    ):
+        value = threshold_stability_metrics.get(metric_name)
+
+        if value is None:
+            continue
+
+        evidence.append(
+            ExplanationEvidence(
+                evidence_id=f"threshold-stability-{metric_name}",
+                metric_name=metric_name,
+                value=float(value),
+                description=(
+                    "Resumo da variação dos thresholds exploratórios "
+                    "ótimos por janela de validação."
+                ),
+                source="classification_runner",
+                split="validation",
+                sample_count=len(feature_importance_by_window),
+            )
+        )
+
+    limitations = (
+        ExplainabilityLimitation(
+            category="permutation_importance",
+            description=(
+                "A importância por permutação mede a alteração da métrica "
+                "após perturbar uma variável."
+            ),
+            impact=(
+                "Não deve ser interpretada como efeito causal nem como "
+                "contribuição isolada quando existem variáveis correlacionadas."
+            ),
+            mitigation=(
+                "Avaliar relações entre features e complementar a interpretação "
+                "com conhecimento operacional e análises por grupos."
+            ),
+        ),
+        ExplainabilityLimitation(
+            category="classification_threshold",
+            description=(
+                "A matriz de erros depende do threshold selecionado "
+                "nas previsões agregadas de validação."
+            ),
+            impact=(
+                "Alterações no threshold podem modificar falsos positivos, "
+                "falsos negativos e métricas operacionais."
+            ),
+            mitigation=(
+                "Reavaliar os custos operacionais e a política de decisão "
+                "antes de alterar o threshold em produção."
+            ),
+        ),
+        ExplainabilityLimitation(
+            category="temporal_validation",
+            description=(
+                "As comparações representam somente as janelas temporais "
+                "utilizadas na avaliação."
+            ),
+            impact=(
+                "Os resultados não garantem desempenho idêntico em outros "
+                "períodos ou sob mudanças na distribuição dos dados."
+            ),
+            mitigation=(
+                "Monitorar a distribuição e reavaliar o modelo em novos "
+                "períodos de dados."
+            ),
+        ),
+        ExplainabilityLimitation(
+            category="synthetic_or_operational_coverage",
+            description=(
+                "A representatividade do dataset depende da cobertura "
+                "das variáveis e dos períodos disponíveis."
+            ),
+            impact=(
+                "Fenômenos operacionais ausentes no conjunto avaliado "
+                "não são explicados pelas métricas ou importâncias calculadas."
+            ),
+            mitigation=(
+                "Complementar a avaliação com dados operacionais representativos "
+                "quando estiverem disponíveis e autorizados."
+            ),
+        ),
+    )
+
+    artifact_sha256 = getattr(
+        artifact_metadata,
+        "artifact_sha256",
+        None,
+    )
+
+    provenance = ExplainabilityProvenance(
+        experiment_id=config.experiment_id,
+        dataset_fingerprint=config.dataset_fingerprint,
+        code_version=config.code_version,
+        generator_version=config.generator_version,
+        dataset_version=config.dataset_version,
+        model_version=config.model_version,
+        parent_experiment_id=config.parent_experiment_id,
+        artifact_path=artifact_path,
+        artifact_sha256=artifact_sha256,
+    )
+
+    return MLExplainabilityReport(
+        experiment_id=config.experiment_id,
+        task_type=MLTaskType.CLASSIFICATION,
+        summary=(
+            f"O modelo '{selected_model}' foi selecionado pela maior "
+            "Average Precision média nas janelas de validação. "
+            "A explicabilidade reúne importância por permutação, "
+            "diagnósticos de erros, evidências quantitativas e limitações."
+        ),
+        selection=selection,
+        feature_importance=feature_importance,
+        diagnostics=diagnostics,
+        evidence=tuple(evidence),
+        limitations=limitations,
+        provenance=provenance,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Treinamento e avaliação temporal
 # ---------------------------------------------------------------------------
 
@@ -1460,12 +2263,7 @@ def _evaluate_model_on_validation(
     np.ndarray,
     tuple[Pipeline, ...],
 ]:
-    """Avalia um modelo em todas as janelas expansivas.
-
-    Os pipelines já ajustados são retornados para permitir que a importância
-    por permutação seja calculada posteriormente apenas para o modelo
-    selecionado, sem retreinar os modelos das janelas.
-    """
+    """Avalia um modelo em todas as janelas expansivas."""
 
     window_results: list[ClassificationWindowResult] = []
     validation_targets: list[np.ndarray] = []
@@ -1593,17 +2391,7 @@ def _calculate_feature_importance_by_window(
     permutation_repeats: int,
     random_seed: int,
 ) -> tuple[ClassificationWindowFeatureImportance, ...]:
-    """Calcula importância por permutação nas janelas de validação.
-
-    Cada pipeline já foi treinado exclusivamente com os dados anteriores
-    à sua janela. A permutação ocorre apenas nos dados daquela janela.
-
-    A métrica utilizada é Average Precision. A importância corresponde
-    à diferença entre o score original e o score após a permutação.
-
-    Valores negativos são mantidos, pois podem indicar que a permutação
-    melhorou o score observado naquela amostra.
-    """
+    """Calcula importância por permutação nas janelas de validação."""
 
     if not (len(pipelines) == len(splits) == len(windows) and len(pipelines) > 0):
         raise ClassificationExperimentError(
@@ -1642,7 +2430,10 @@ def _calculate_feature_importance_by_window(
             dtype=np.float64,
         )
 
-        expected_shape = (len(feature_names), permutation_repeats)
+        expected_shape = (
+            len(feature_names),
+            permutation_repeats,
+        )
 
         if raw_importances.shape != expected_shape:
             raise ClassificationExperimentError(
@@ -1655,10 +2446,6 @@ def _calculate_feature_importance_by_window(
                 "A permutação produziu importâncias não finitas."
             )
 
-        # O Bunch retornado por sklearn.inspection.permutation_importance
-        # não inclui baseline_score. A referência já foi calculada pelo
-        # executor para esta mesma janela, usando o mesmo pipeline,
-        # X_test, y_test e a métrica Average Precision.
         expected_baseline = window.metrics.get("average_precision")
 
         if expected_baseline is None:
@@ -1693,8 +2480,6 @@ def _calculate_feature_importance_by_window(
                 )
             )
 
-        # Ordenação determinística: maior importância primeiro; em caso
-        # de empate, o nome da feature define uma ordem estável.
         unranked.sort(
             key=lambda item: (
                 -item[1],
@@ -1792,8 +2577,6 @@ def _calculate_feature_importance_stability(
             )
         )
 
-    # Mantém a mesma regra de ordenação: importância média decrescente
-    # e nome como desempate determinístico.
     stability_results.sort(
         key=lambda item: (
             -item.mean_importance,
@@ -1816,23 +2599,12 @@ def _select_best_threshold(
     *,
     calibration_n_bins: int,
 ) -> float:
-    """Seleciona o threshold que maximiza F1 na partição fornecida.
-
-    A seleção utiliza somente as observações e probabilidades recebidas.
-    No fluxo do experimento, esses vetores são previsões OOF das janelas
-    de validação, nunca previsões do holdout.
-
-    O cálculo de F1 é feito diretamente a partir da matriz de confusão.
-    Isso evita recalcular Average Precision, ROC-AUC, Brier Score,
-    Log Loss e métricas de calibração para cada threshold candidato.
-
-    O argumento calibration_n_bins é mantido no contrato interno e
-    validado, embora não seja necessário para calcular F1.
-    """
+    """Seleciona o threshold que maximiza F1 na partição fornecida."""
 
     _validate_calibration_n_bins(calibration_n_bins)
 
     normalized_targets = np.asarray(y_true)
+
     normalized_probabilities = np.asarray(
         probabilities,
         dtype=np.float64,
@@ -1891,15 +2663,8 @@ def _select_best_threshold(
 
         f1_score = 0.0 if denominator == 0 else (2.0 * true_positive) / denominator
 
-        candidate_results.append(
-            (
-                threshold,
-                f1_score,
-            )
-        )
+        candidate_results.append((threshold, f1_score))
 
-    # Empates favorecem o threshold mais próximo de 0.5.
-    # Se ainda houver empate, o menor valor é escolhido.
     selected_threshold, _ = max(
         candidate_results,
         key=lambda item: (
@@ -1924,18 +2689,14 @@ def _build_threshold_window_diagnostics(
     tuple[ClassificationThresholdWindowDiagnostic, ...],
     Mapping[str, float | int | None],
 ]:
-    """Compara o threshold global com thresholds ótimos por janela.
-
-    O threshold global já foi selecionado usando as previsões agregadas
-    da validação. O melhor threshold de cada janela é calculado apenas
-    para diagnóstico exploratório de estabilidade.
-
-    As métricas por janela usam somente as previsões daquela janela.
-    Não há retreinamento nem avaliação no holdout nesta função.
-    """
+    """Compara o threshold global com thresholds ótimos por janela."""
 
     normalized_targets = np.asarray(y_true)
-    normalized_probabilities = np.asarray(probabilities, dtype=np.float64)
+
+    normalized_probabilities = np.asarray(
+        probabilities,
+        dtype=np.float64,
+    )
 
     if normalized_targets.ndim != 1 or normalized_probabilities.ndim != 1:
         raise ClassificationExperimentError(
@@ -1952,7 +2713,9 @@ def _build_threshold_window_diagnostics(
             "O diagnóstico de threshold exige previsões de validação."
         )
 
-    normalized_candidates = _validate_threshold_candidates(threshold_candidates)
+    normalized_candidates = _validate_threshold_candidates(
+        threshold_candidates,
+    )
 
     if selected_threshold not in normalized_candidates:
         raise ClassificationExperimentError(
@@ -1984,8 +2747,6 @@ def _build_threshold_window_diagnostics(
             threshold=selected_threshold,
         )
 
-        # Esse threshold é apenas descritivo. Não será usado no holdout,
-        # não substituirá o threshold global e não altera a seleção do modelo.
         window_optimal_threshold = _select_best_threshold(
             window_targets,
             window_probabilities,
@@ -2035,6 +2796,7 @@ def _build_threshold_window_diagnostics(
         rel_tol=0.0,
         abs_tol=1e-12,
     )
+
     selected_at_upper_boundary = math.isclose(
         selected_threshold,
         candidate_max,
@@ -2084,7 +2846,10 @@ def _build_threshold_window_diagnostics(
         ),
     }
 
-    return tuple(diagnostics), MappingProxyType(stability_metrics)
+    return (
+        tuple(diagnostics),
+        MappingProxyType(stability_metrics),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2100,6 +2865,7 @@ def _existing_artifact_check(
 
     try:
         artifact_store.load_metadata(experiment_id)
+
     except ArtifactNotFoundError:
         return
 
@@ -2128,12 +2894,7 @@ def _history_metrics(
     model_results: tuple[ClassificationModelResult, ...],
     selected_model: str,
 ) -> dict[str, float | int | None]:
-    """Seleciona métricas numéricas para o registro principal do histórico.
-
-    Além das métricas do modelo selecionado, registra a Average Precision
-    média e por janela de todos os modelos comparados. Isso permite auditar
-    a seleção sem depender apenas do nome do modelo escolhido.
-    """
+    """Seleciona métricas numéricas para o registro principal do histórico."""
 
     names = (
         "average_precision",
@@ -2163,11 +2924,15 @@ def _history_metrics(
 
     result["selected_threshold"] = float(selected_threshold)
 
-    for index, diagnostic in enumerate(threshold_window_diagnostics, start=1):
+    for index, diagnostic in enumerate(
+        threshold_window_diagnostics,
+        start=1,
+    ):
         prefix = f"validation_window_{index}"
 
         result[f"{prefix}_actual_positive_rate"] = diagnostic.actual_positive_rate
         result[f"{prefix}_selected_threshold"] = diagnostic.selected_threshold
+
         result[f"{prefix}_window_optimal_threshold"] = (
             diagnostic.window_optimal_threshold
         )
@@ -2187,19 +2952,21 @@ def _history_metrics(
             None if value is None else float(value)
         )
 
-    # Preserva as métricas de comparação de todos os modelos no histórico.
-    # Average Precision não depende de threshold, portanto os valores
-    # das janelas são diretamente comparáveis entre os classificadores.
     for model_result in model_results:
         prefix = f"model_comparison_{model_result.model_name}"
 
         result[f"{prefix}_mean_validation_average_precision"] = float(
             model_result.mean_average_precision
         )
+
         result[f"{prefix}_validation_window_count"] = len(model_result.windows)
+
         result[f"{prefix}_selected"] = int(model_result.model_name == selected_model)
 
-        for window_index, window in enumerate(model_result.windows, start=1):
+        for window_index, window in enumerate(
+            model_result.windows,
+            start=1,
+        ):
             average_precision = window.metrics.get("average_precision")
 
             result[f"{prefix}_validation_window_{window_index}_average_precision"] = (
@@ -2247,7 +3014,7 @@ def _serialize_model_comparison(
     return [
         {
             "model_name": model_result.model_name,
-            "mean_validation_average_precision": model_result.mean_average_precision,
+            "mean_validation_average_precision": (model_result.mean_average_precision),
             "selected": model_result.model_name == selected_model,
             "windows": [
                 {
@@ -2383,103 +3150,34 @@ def run_cancellation_classification_experiment(
     calibration_n_bins: int = DEFAULT_CALIBRATION_N_BINS,
     permutation_repeats: int = DEFAULT_PERMUTATION_IMPORTANCE_REPEATS,
     include_cancellation_features: bool = False,
+    model_version: str | None = None,
+    parent_experiment_id: str | None = None,
 ) -> ClassificationExperimentReport:
-    """Executa a comparação temporal de classificadores de cancelamento.
-
-    O protocolo padrão utiliza:
-    - Treinamento inicial até agosto de 2025.
-    - Validação expansiva em setembro e outubro de 2025.
-    - Holdout final em novembro e dezembro de 2025.
-
-    O perfil de features padrão é baseline. Quando
-    include_cancellation_features=True, o experimento utiliza também
-    cinco features derivadas disponíveis em ORDER_CREATED.
-
-    A feature restaurant_avg_rating continua excluída dos dois perfis
-    enquanto sua disponibilidade histórica não for comprovada.
-
-    A seleção do modelo é realizada pela média da Average Precision
-    nas janelas de validação.
-
-    O threshold global é selecionado pela maximização de F1 nas
-    previsões agregadas das janelas de validação do modelo escolhido.
-
-    A grade padrão cobre o intervalo [0, 1] com resolução de 0.001.
-    O método registra se o threshold escolhido atingiu uma das
-    fronteiras da grade.
-
-    Depois da seleção global, o executor calcula métricas de operação
-    desse threshold em cada janela. Também calcula thresholds ótimos
-    individuais por janela, exclusivamente para diagnóstico exploratório
-    de estabilidade. Esses thresholds individuais não são utilizados
-    na avaliação do holdout.
-
-    A calibração é diagnosticada com intervalos uniformes de probabilidade.
-    Curvas, ECE e MCE são calculados para cada janela, para a validação
-    agregada do modelo escolhido e para o holdout final.
-
-    A importância por permutação é calculada para o modelo selecionado
-    em cada janela de validação, utilizando Average Precision. Os
-    pipelines já treinados são reutilizados. Nenhuma permutação é
-    executada no holdout.
-
-    A comparação de Average Precision de todos os modelos é registrada
-    no histórico e nos metadados do artefato.
-
-    O pipeline final é treinado com todos os dados anteriores ao holdout
-    e avaliado no período final.
-
-    Args:
-        experiment_id: Identificador único do experimento.
-        dataset: Dataset previamente carregado e validado.
-        history_store: Repositório SQLite do histórico.
-        artifact_store: Repositório de artefatos.
-        model_names: Modelos participantes da comparação.
-        random_seed: Seed dos estimadores.
-        n_jobs: Número de trabalhos paralelos.
-        model_params: Parâmetros adicionais por classificador.
-        validation_windows: Janelas cronológicas de validação.
-        holdout_start: Primeiro dia do holdout final.
-        holdout_end: Último dia do holdout final.
-        threshold_candidates: Thresholds permitidos para seleção.
-        calibration_n_bins: Quantidade de faixas uniformes de calibração.
-        permutation_repeats: Número de repetições para importância por permutação.
-        include_cancellation_features: Ativa o perfil experimental de cinco
-            features derivadas. False preserva o perfil baseline original.
-
-    Returns:
-        Relatório imutável com resultados de validação, threshold,
-        estabilidade temporal, calibração, importância das features
-        e holdout.
-
-    Raises:
-        TypeError: Se os objetos principais ou configurações booleanas
-            possuírem tipos incompatíveis.
-        ValueError: Se configurações ou intervalos forem inválidos.
-        ClassificationExperimentError: Se uma partição não puder ser avaliada.
-    """
+    """Executa a comparação temporal de classificadores de cancelamento."""
 
     normalized_id = _validate_experiment_id(experiment_id)
     normalized_seed = _validate_random_seed(random_seed)
     normalized_jobs = _validate_n_jobs(n_jobs)
 
     normalized_calibration_bins = _validate_calibration_n_bins(calibration_n_bins)
+
     normalized_permutation_repeats = _validate_permutation_repeats(permutation_repeats)
 
     if not isinstance(include_cancellation_features, bool):
         raise TypeError("'include_cancellation_features' deve ser booleano.")
 
     normalized_models = _validate_model_names(model_names)
-    normalized_thresholds = _validate_threshold_candidates(
-        threshold_candidates,
-    )
 
-    normalized_windows, normalized_holdout_start, normalized_holdout_end = (
-        _normalize_windows(
-            validation_windows,
-            holdout_start,
-            holdout_end,
-        )
+    normalized_thresholds = _validate_threshold_candidates(threshold_candidates)
+
+    (
+        normalized_windows,
+        normalized_holdout_start,
+        normalized_holdout_end,
+    ) = _normalize_windows(
+        validation_windows,
+        holdout_start,
+        holdout_end,
     )
 
     normalized_model_params = _validate_model_parameters(
@@ -2500,10 +3198,6 @@ def run_cancellation_classification_experiment(
         artifact_store,
         normalized_id,
     )
-
-    # -----------------------------------------------------------------------
-    # Preparação dos dados e divisões temporais
-    # -----------------------------------------------------------------------
 
     supervised, feature_names, feature_definitions = _build_supervised_dataset(
         dataset,
@@ -2527,10 +3221,6 @@ def run_cancellation_classification_experiment(
             "A quantidade de janelas temporais retornadas é incompatível."
         )
 
-    # IMPORTANTE: utilizar uma data civil, não um Timestamp à meia-noite.
-    # O contrato de splitting.py interpreta uma data sem horário como
-    # o último instante daquele dia. Assim, todo o dia anterior ao holdout
-    # é incluído no treinamento final.
     holdout_train_end = (
         pd.Timestamp(normalized_holdout_start) - pd.Timedelta(days=1)
     ).strftime("%Y-%m-%d")
@@ -2582,11 +3272,12 @@ def run_cancellation_classification_experiment(
                 "Uma janela de validação alcançou o período do holdout."
             )
 
-    # -----------------------------------------------------------------------
-    # Configuração e histórico
-    # -----------------------------------------------------------------------
-
-    threshold_grid_steps = np.diff(np.asarray(normalized_thresholds, dtype=np.float64))
+    threshold_grid_steps = np.diff(
+        np.asarray(
+            normalized_thresholds,
+            dtype=np.float64,
+        )
+    )
 
     threshold_grid_resolution = (
         float(np.min(threshold_grid_steps)) if threshold_grid_steps.size else None
@@ -2602,7 +3293,7 @@ def run_cancellation_classification_experiment(
         "selection_metric": "average_precision",
         "threshold_metric": "f1",
         "threshold_selection_strategy": THRESHOLD_SELECTION_STRATEGY,
-        "threshold_window_diagnostic_strategy": (THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY),
+        "threshold_window_diagnostic_strategy": THRESHOLD_WINDOW_DIAGNOSTIC_STRATEGY,
         "threshold_tie_break_strategy": THRESHOLD_TIE_BREAK_STRATEGY,
         "threshold_candidates": list(normalized_thresholds),
         "threshold_candidate_min": normalized_thresholds[0],
@@ -2616,11 +3307,7 @@ def run_cancellation_classification_experiment(
         "permutation_importance_repeats": normalized_permutation_repeats,
         "permutation_importance_random_seed": normalized_seed,
         "validation_windows": [
-            {
-                "start": start,
-                "end": end,
-            }
-            for start, end in normalized_windows
+            {"start": start, "end": end} for start, end in normalized_windows
         ],
         "holdout": {
             "start": normalized_holdout_start,
@@ -2630,9 +3317,6 @@ def run_cancellation_classification_experiment(
         "final_holdout_policy": "single_evaluation_after_selection",
     }
 
-    # O manifesto v1 anterior ao versionamento não armazena generator_version
-    # nos metadados carregados. Nesse caso, preservamos o valor histórico.
-    # Para v2, utilizamos a identificação explícita fornecida pelo manifesto.
     resolved_generator_version = dataset.metadata.generator_version or GENERATOR_VERSION
 
     config = MLExperimentConfig(
@@ -2647,14 +3331,25 @@ def run_cancellation_classification_experiment(
         algorithm="temporal_model_comparison",
         random_seed=normalized_seed,
         generator_version=resolved_generator_version,
-        code_version=EXPERIMENT_CODE_VERSION,
+        code_version=_resolve_code_version(),
         hyperparameters=history_hyperparameters,
         allow_retrospective_features=False,
         dataset_version=dataset.metadata.version,
+        model_version=model_version,
+        parent_experiment_id=parent_experiment_id,
+    )
+
+    _validate_parent_lineage(
+        history_store,
+        artifact_store,
+        config,
     )
 
     history_store.create_experiment(config)
     history_store.start_experiment(normalized_id)
+
+    artifact_metadata: Any | None = None
+    history_finalized = False
 
     try:
         # ---------------------------------------------------------------
@@ -2662,8 +3357,16 @@ def run_cancellation_classification_experiment(
         # ---------------------------------------------------------------
 
         model_results: list[ClassificationModelResult] = []
-        validation_predictions: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        validation_pipelines: dict[str, tuple[Pipeline, ...]] = {}
+
+        validation_predictions: dict[
+            str,
+            tuple[np.ndarray, np.ndarray],
+        ] = {}
+
+        validation_pipelines: dict[
+            str,
+            tuple[Pipeline, ...],
+        ] = {}
 
         for model_name in normalized_models:
             (
@@ -2703,17 +3406,15 @@ def run_cancellation_classification_experiment(
 
         selected_model_name = selected_result.model_name
 
-        selected_validation_y, selected_validation_probabilities = (
-            validation_predictions[selected_model_name]
-        )
+        (
+            selected_validation_y,
+            selected_validation_probabilities,
+        ) = validation_predictions[selected_model_name]
 
         # ---------------------------------------------------------------
         # Importância por permutação do modelo selecionado
         # ---------------------------------------------------------------
 
-        # Os pipelines pertencem às respectivas janelas e foram treinados
-        # apenas com os registros anteriores a cada janela. São reutilizados
-        # sem novo ajuste e sem acesso ao holdout.
         feature_importance_by_window = _calculate_feature_importance_by_window(
             validation_pipelines[selected_model_name],
             validation_splits,
@@ -2804,12 +3505,26 @@ def run_cancellation_classification_experiment(
         )
 
         # ---------------------------------------------------------------
-        # Preparação dos objetos finais antes da publicação
+        # Diagnósticos de erros de classificação
         # ---------------------------------------------------------------
 
-        # O caminho é determinístico a partir do ArtifactStore e do
-        # identificador validado. Assim, o relatório pode ser construído
-        # antes de publicar o artefato.
+        diagnostics = _build_classification_diagnostics(
+            experiment_id=normalized_id,
+            validation_targets=selected_validation_y,
+            validation_probabilities=selected_validation_probabilities,
+            validation_splits=validation_splits,
+            validation_windows=selected_result.windows,
+            holdout_targets=holdout_y_test,
+            holdout_probabilities=holdout_probabilities,
+            holdout_dataframe=holdout_split.test,
+            feature_names=feature_names,
+            selected_threshold=selected_threshold,
+        )
+
+        # ---------------------------------------------------------------
+        # Preparação dos objetos finais
+        # ---------------------------------------------------------------
+
         artifact_path = str((artifact_store.root / normalized_id).resolve())
 
         holdout_positive_count = int(np.count_nonzero(holdout_y_test.to_numpy() == 1))
@@ -2833,37 +3548,38 @@ def run_cancellation_classification_experiment(
             calibration_curve=holdout_calibration_curve,
         )
 
-        # O relatório completo é construído e validado antes da publicação
-        # do artefato e antes de o histórico receber o estado COMPLETED.
-        # Uma falha nesta etapa ainda permite finalizar o registro como FAILED.
-        report = ClassificationExperimentReport(
+        history_metrics = _history_metrics(
+            validation_metrics,
+            holdout_metrics,
+            selected_threshold,
+            threshold_window_diagnostics,
+            threshold_stability_metrics,
+            feature_importance_by_window,
+            feature_importance_stability,
+            normalized_model_results,
+            selected_model_name,
+        )
+
+        history_result = MLExperimentResult(
             experiment_id=normalized_id,
-            dataset_fingerprint=dataset.metadata.fingerprint,
-            feature_names=feature_names,
-            model_results=normalized_model_results,
-            selected_model=selected_model_name,
-            selected_threshold=selected_threshold,
-            threshold_metric="f1",
-            calibration_n_bins=normalized_calibration_bins,
-            calibration_binning_strategy=CALIBRATION_BINNING_STRATEGY,
-            validation_metrics=validation_metrics,
-            validation_calibration_curve=validation_calibration_curve,
-            threshold_window_diagnostics=threshold_window_diagnostics,
-            threshold_stability_metrics=threshold_stability_metrics,
-            feature_importance_method=PERMUTATION_IMPORTANCE_METHOD,
-            feature_importance_scoring=PERMUTATION_IMPORTANCE_SCORING,
-            feature_importance_repeats=normalized_permutation_repeats,
-            feature_importance_random_seed=normalized_seed,
-            feature_importance_by_window=feature_importance_by_window,
-            feature_importance_stability=feature_importance_stability,
-            holdout=holdout_result,
+            status=ExperimentStatus.COMPLETED,
+            metrics=history_metrics,
             artifact_path=artifact_path,
         )
 
         # ---------------------------------------------------------------
-        # Preparação dos metadados do artefato
+        # Metadados do artefato
         # ---------------------------------------------------------------
 
+        # Os metadados de explicabilidade possuem agora uma representação
+        # estruturada em MLExplainabilityReport e no histórico SQLite v2.
+        #
+        # Os campos históricos abaixo são mantidos para compatibilidade
+        # com consumidores de ArtifactMetadata.hyperparameters e artefatos
+        # criados por versões anteriores do runner.
+        #
+        # Essa duplicação é intencional durante a transição de contrato:
+        # não remover sem uma migração explícita dos consumidores.
         artifact_hyperparameters = {
             "model_params": normalized_model_params.get(
                 selected_model_name,
@@ -2887,8 +3603,8 @@ def run_cancellation_classification_experiment(
             "threshold_candidate_count": len(normalized_thresholds),
             "threshold_grid_resolution": threshold_grid_resolution,
             "threshold_stability_metrics": dict(threshold_stability_metrics),
-            "threshold_window_diagnostics": _serialize_threshold_diagnostics(
-                threshold_window_diagnostics
+            "threshold_window_diagnostics": (
+                _serialize_threshold_diagnostics(threshold_window_diagnostics)
             ),
             "selection_metric": "average_precision",
             "model_comparison": _serialize_model_comparison(
@@ -2906,32 +3622,10 @@ def run_cancellation_classification_experiment(
             ),
         }
 
-        history_metrics = _history_metrics(
-            validation_metrics,
-            holdout_metrics,
-            selected_threshold,
-            threshold_window_diagnostics,
-            threshold_stability_metrics,
-            feature_importance_by_window,
-            feature_importance_stability,
-            normalized_model_results,
-            selected_model_name,
-        )
-
-        history_result = MLExperimentResult(
-            experiment_id=normalized_id,
-            status=ExperimentStatus.COMPLETED,
-            metrics=history_metrics,
-            artifact_path=artifact_path,
-        )
-
         # ---------------------------------------------------------------
-        # Publicação do pipeline completo e dos metadados
+        # Publicação do pipeline e metadados
         # ---------------------------------------------------------------
 
-        # Guardamos os metadados exatos retornados pela publicação.
-        # Eles serão usados para verificar a identidade e a integridade
-        # caso a finalização do histórico precise ser compensada.
         artifact_metadata = artifact_store.save_model(
             final_pipeline,
             experiment_id=normalized_id,
@@ -2943,44 +3637,92 @@ def run_cancellation_classification_experiment(
             feature_names=feature_names,
             hyperparameters=artifact_hyperparameters,
             random_seed=normalized_seed,
+            model_version=model_version,
+            parent_experiment_id=parent_experiment_id,
         )
 
         # ---------------------------------------------------------------
-        # Finalização do histórico com compensação do artefato
+        # Explicabilidade estruturada com proveniência do artefato
         # ---------------------------------------------------------------
 
-        try:
-            history_store.finish_experiment(history_result)
+        explainability_report = _build_classification_explainability_report(
+            config=config,
+            model_results=normalized_model_results,
+            selected_model=selected_model_name,
+            selected_threshold=selected_threshold,
+            threshold_stability_metrics=threshold_stability_metrics,
+            feature_importance_by_window=feature_importance_by_window,
+            feature_importance_stability=feature_importance_stability,
+            diagnostics=diagnostics,
+            validation_metrics=validation_metrics,
+            holdout_metrics=holdout_metrics,
+            validation_sample_count=len(selected_validation_y),
+            holdout_sample_count=len(holdout_y_test),
+            permutation_repeats=normalized_permutation_repeats,
+            random_seed=normalized_seed,
+            artifact_path=artifact_path,
+            artifact_metadata=artifact_metadata,
+        )
 
-        except Exception as finalization_error:
-            try:
-                # A remoção exige os metadados exatos da publicação desta
-                # execução. Artefatos ausentes, modificados ou divergentes
-                # não serão removidos pelo ArtifactStore.
-                artifact_store.rollback_model(artifact_metadata)
+        report = ClassificationExperimentReport(
+            experiment_id=normalized_id,
+            dataset_fingerprint=dataset.metadata.fingerprint,
+            feature_names=feature_names,
+            model_results=normalized_model_results,
+            selected_model=selected_model_name,
+            selected_threshold=selected_threshold,
+            threshold_metric="f1",
+            calibration_n_bins=normalized_calibration_bins,
+            calibration_binning_strategy=CALIBRATION_BINNING_STRATEGY,
+            validation_metrics=validation_metrics,
+            validation_calibration_curve=validation_calibration_curve,
+            threshold_window_diagnostics=threshold_window_diagnostics,
+            threshold_stability_metrics=threshold_stability_metrics,
+            feature_importance_method=PERMUTATION_IMPORTANCE_METHOD,
+            feature_importance_scoring=PERMUTATION_IMPORTANCE_SCORING,
+            feature_importance_repeats=normalized_permutation_repeats,
+            feature_importance_random_seed=normalized_seed,
+            feature_importance_by_window=feature_importance_by_window,
+            feature_importance_stability=feature_importance_stability,
+            holdout=holdout_result,
+            artifact_path=artifact_path,
+            diagnostics=diagnostics,
+            explainability=explainability_report,
+        )
 
-            except Exception as rollback_error:
-                # Preserva a exceção que originou a falha da finalização.
-                # A falha de compensação fica anexada para diagnóstico.
-                finalization_error.add_note(
-                    "A finalização do histórico falhou e o rollback do artefato "
-                    "também não pôde ser concluído: "
-                    f"{type(rollback_error).__name__}: {rollback_error}"
-                )
+        # ---------------------------------------------------------------
+        # Finalização do histórico com explicabilidade na mesma transação
+        # ---------------------------------------------------------------
 
-            raise
+        history_store.finish_experiment(
+            history_result,
+            explainability=explainability_report,
+        )
+
+        history_finalized = True
 
         return report
 
     except Exception as exc:
+        if artifact_metadata is not None and not history_finalized:
+            try:
+                artifact_store.rollback_model(artifact_metadata)
+
+            except Exception as rollback_error:
+                exc.add_note(
+                    "A execução falhou e o rollback do artefato também "
+                    "não pôde ser concluído: "
+                    f"{type(rollback_error).__name__}: {rollback_error}"
+                )
+
         try:
             _finish_failed_experiment(
                 history_store,
                 normalized_id,
                 exc,
             )
+
         except Exception:
-            # Preserva a exceção original mesmo se o registro da falha falhar.
             pass
 
         raise

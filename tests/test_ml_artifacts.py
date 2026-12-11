@@ -75,7 +75,7 @@ def make_save_arguments():
 
 
 def make_metadata_payload(**overrides):
-    """Monta um contrato de metadados válido."""
+    """Monta um contrato de metadados válido na versão atual."""
 
     payload = {
         "schema_version": ARTIFACT_METADATA_VERSION,
@@ -105,9 +105,22 @@ def make_metadata_payload(**overrides):
             "scikit_learn": "1.9.1",
             "joblib": "1.5.0",
         },
+        "model_version": None,
+        "parent_experiment_id": None,
     }
 
     payload.update(overrides)
+
+    return payload
+
+
+def make_legacy_metadata_payload(**overrides):
+    """Monta um contrato de metadados legado versão 1."""
+
+    payload = make_metadata_payload(schema_version=1, **overrides)
+
+    payload.pop("model_version", None)
+    payload.pop("parent_experiment_id", None)
 
     return payload
 
@@ -154,6 +167,8 @@ def test_metadata_creates_valid_contract():
     assert metadata.model_name == "logistic_regression"
     assert metadata.task_type == "classification"
     assert metadata.schema_version == ARTIFACT_METADATA_VERSION
+    assert metadata.model_version is None
+    assert metadata.parent_experiment_id is None
     assert len(metadata.dataset_fingerprint) == 64
     assert len(metadata.artifact_sha256) == 64
 
@@ -332,7 +347,7 @@ def test_metadata_rejects_mapping_as_feature_names():
         "",
         " ",
         "../outside",
-        "..",
+        " .. ",
         ".",
         "folder/experiment",
         "folder\\experiment",
@@ -442,6 +457,285 @@ def test_metadata_rejects_non_json_compatible_hyperparameters():
         )
 
 
+# ---------------------------------------------------------------------------
+# Compatibilidade entre versões de metadados
+# ---------------------------------------------------------------------------
+
+
+def test_metadata_accepts_legacy_schema_version_1():
+    metadata = ArtifactMetadata(**make_legacy_metadata_payload())
+
+    assert metadata.schema_version == 1
+    assert metadata.model_version is None
+    assert metadata.parent_experiment_id is None
+
+
+def test_metadata_legacy_version_1_round_trips_without_lineage_fields():
+    metadata = ArtifactMetadata(**make_legacy_metadata_payload())
+
+    serialized = metadata.to_dict()
+
+    assert serialized["schema_version"] == 1
+    assert "model_version" not in serialized
+    assert "parent_experiment_id" not in serialized
+
+    restored = ArtifactMetadata.from_dict(serialized)
+
+    assert restored.to_dict() == serialized
+    assert restored.model_version is None
+    assert restored.parent_experiment_id is None
+
+
+def test_metadata_version_2_includes_lineage_fields():
+    metadata = ArtifactMetadata(
+        **make_metadata_payload(
+            model_version="1.2.3",
+            parent_experiment_id="classification-parent-001",
+        )
+    )
+
+    serialized = metadata.to_dict()
+
+    assert serialized["schema_version"] == 2
+    assert serialized["model_version"] == "1.2.3"
+    assert serialized["parent_experiment_id"] == "classification-parent-001"
+
+
+def test_metadata_version_2_round_trips_lineage_fields():
+    metadata = ArtifactMetadata(
+        **make_metadata_payload(
+            model_version="2.0.0",
+            parent_experiment_id="classification-parent-001",
+        )
+    )
+
+    restored = ArtifactMetadata.from_dict(metadata.to_dict())
+
+    assert restored.model_version == "2.0.0"
+    assert restored.parent_experiment_id == "classification-parent-001"
+    assert restored.to_dict() == metadata.to_dict()
+
+
+def test_metadata_version_2_preserves_none_lineage_fields():
+    metadata = ArtifactMetadata(**make_metadata_payload())
+
+    serialized = metadata.to_dict()
+
+    assert serialized["schema_version"] == 2
+    assert serialized["model_version"] is None
+    assert serialized["parent_experiment_id"] is None
+
+
+def test_metadata_rejects_lineage_fields_in_legacy_version_1():
+    with pytest.raises(ValueError, match="versão 1"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                schema_version=1,
+                model_version="1.0.0",
+            )
+        )
+
+
+def test_metadata_rejects_parent_lineage_in_legacy_version_1():
+    with pytest.raises(ValueError, match="versão 1"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                schema_version=1,
+                parent_experiment_id="classification-parent-001",
+            )
+        )
+
+
+def test_metadata_rejects_unexpected_lineage_fields_in_legacy_json():
+    payload = make_legacy_metadata_payload()
+    payload["model_version"] = "1.0.0"
+
+    with pytest.raises(ArtifactIntegrityError, match="incompatível"):
+        ArtifactMetadata.from_dict(payload)
+
+
+def test_metadata_rejects_missing_lineage_fields_in_version_2():
+    payload = make_metadata_payload()
+    payload.pop("model_version")
+
+    with pytest.raises(ArtifactIntegrityError, match="incompatível"):
+        ArtifactMetadata.from_dict(payload)
+
+
+# ---------------------------------------------------------------------------
+# Versão semântica do modelo
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_version",
+    [
+        "0.0.0",
+        "1.0.0",
+        "1.2.3",
+        "10.20.30",
+        "1.2.3-alpha",
+        "1.2.3-beta.1",
+        "1.2.3-rc.2",
+        "1.2.3+build.123",
+        "1.2.3-alpha+build.123",
+    ],
+)
+def test_metadata_accepts_valid_semantic_model_versions(valid_version):
+    metadata = ArtifactMetadata(**make_metadata_payload(model_version=valid_version))
+
+    assert metadata.model_version == valid_version
+
+
+def test_metadata_normalizes_model_version():
+    metadata = ArtifactMetadata(**make_metadata_payload(model_version=" 1.2.3 "))
+
+    assert metadata.model_version == "1.2.3"
+
+
+@pytest.mark.parametrize(
+    "empty_version",
+    [
+        "",
+        " ",
+    ],
+)
+def test_metadata_normalizes_empty_model_version_to_none(empty_version):
+    metadata = ArtifactMetadata(**make_metadata_payload(model_version=empty_version))
+
+    assert metadata.model_version is None
+
+
+def test_metadata_accepts_missing_model_version():
+    metadata = ArtifactMetadata(**make_metadata_payload(model_version=None))
+
+    assert metadata.model_version is None
+
+
+@pytest.mark.parametrize(
+    "invalid_version",
+    [
+        "v1",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-alpha..1",
+        "1.2.3+build value",
+        1,
+        True,
+    ],
+)
+def test_metadata_rejects_invalid_semantic_model_versions(invalid_version):
+    expected_exception = (
+        TypeError if not isinstance(invalid_version, (str, type(None))) else ValueError
+    )
+
+    with pytest.raises(expected_exception, match="model_version"):
+        ArtifactMetadata(**make_metadata_payload(model_version=invalid_version))
+
+
+def test_metadata_rejects_invalid_model_version_during_reconstruction():
+    payload = make_metadata_payload(model_version="invalid")
+
+    with pytest.raises(ArtifactIntegrityError, match="inválidos"):
+        ArtifactMetadata.from_dict(payload)
+
+
+# ---------------------------------------------------------------------------
+# Linhagem dos modelos
+# ---------------------------------------------------------------------------
+
+
+def test_metadata_accepts_valid_parent_experiment_id():
+    metadata = ArtifactMetadata(
+        **make_metadata_payload(
+            parent_experiment_id="classification-parent-001",
+        )
+    )
+
+    assert metadata.parent_experiment_id == "classification-parent-001"
+
+
+def test_metadata_normalizes_parent_experiment_id():
+    metadata = ArtifactMetadata(
+        **make_metadata_payload(
+            parent_experiment_id=" classification-parent-001 ",
+        )
+    )
+
+    assert metadata.parent_experiment_id == "classification-parent-001"
+
+
+def test_metadata_accepts_none_parent_experiment_id():
+    metadata = ArtifactMetadata(**make_metadata_payload(parent_experiment_id=None))
+
+    assert metadata.parent_experiment_id is None
+
+
+def test_metadata_normalizes_empty_parent_experiment_id_to_none():
+    metadata = ArtifactMetadata(**make_metadata_payload(parent_experiment_id=" "))
+
+    assert metadata.parent_experiment_id is None
+
+
+def test_metadata_rejects_parent_equal_to_own_experiment_id():
+    with pytest.raises(ValueError, match="não pode ser igual"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                parent_experiment_id="classification-test-001",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_parent_id",
+    [
+        "../outside",
+        "folder/experiment",
+        "folder\\experiment",
+        "a" * 129,
+        ".",
+        "..",
+    ],
+)
+def test_metadata_rejects_invalid_parent_experiment_identifier(
+    invalid_parent_id,
+):
+    with pytest.raises(ValueError, match="experiment_id"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                parent_experiment_id=invalid_parent_id,
+            )
+        )
+
+
+def test_metadata_rejects_non_string_parent_experiment_id():
+    with pytest.raises(TypeError, match="parent_experiment_id"):
+        ArtifactMetadata(
+            **make_metadata_payload(parent_experiment_id=123),
+        )
+
+
+def test_metadata_rejects_parent_equal_to_experiment_id_after_normalization():
+    with pytest.raises(ValueError, match="não pode ser igual"):
+        ArtifactMetadata(
+            **make_metadata_payload(
+                experiment_id="classification-test-001",
+                parent_experiment_id=" classification-test-001 ",
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reconstrução de contratos inválidos
+# ---------------------------------------------------------------------------
+
+
 def test_metadata_rejects_missing_fields_during_reconstruction():
     payload = make_metadata_payload()
     payload.pop("model_name")
@@ -455,6 +749,14 @@ def test_metadata_rejects_unexpected_fields_during_reconstruction():
     payload["unexpected"] = "invalid"
 
     with pytest.raises(ArtifactIntegrityError, match="incompatível"):
+        ArtifactMetadata.from_dict(payload)
+
+
+def test_metadata_rejects_unsupported_version_during_reconstruction():
+    payload = make_metadata_payload()
+    payload["schema_version"] = 999
+
+    with pytest.raises(ArtifactIntegrityError, match="não suportada"):
         ArtifactMetadata.from_dict(payload)
 
 
@@ -523,6 +825,9 @@ def test_store_returns_metadata_with_expected_information(
     assert metadata.model_name == "logistic_regression"
     assert metadata.task_type == "classification"
     assert metadata.dataset_fingerprint == FINGERPRINT
+    assert metadata.schema_version == 2
+    assert metadata.model_version is None
+    assert metadata.parent_experiment_id is None
     assert metadata.feature_names == (
         "items_total",
         "distance_km",
@@ -566,8 +871,239 @@ def test_store_saves_metadata_as_valid_json(
 
     payload = json.loads(metadata_path.read_text(encoding="utf-8"))
 
+    assert payload["schema_version"] == 2
     assert payload["experiment_id"] == metadata.experiment_id
     assert payload["artifact_sha256"] == metadata.artifact_sha256
+    assert "model_version" in payload
+    assert "parent_experiment_id" in payload
+
+
+def test_store_saves_model_version(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    metadata = artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "model_version": "1.2.3",
+            }
+        ),
+    )
+
+    assert metadata.model_version == "1.2.3"
+
+    restored = artifact_store.load_metadata(metadata.experiment_id)
+
+    assert restored.model_version == "1.2.3"
+
+
+def test_store_saves_model_lineage(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    parent_metadata = artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-parent-001",
+                "model_version": "1.0.0",
+            }
+        ),
+    )
+
+    child_metadata = artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-child-001",
+                "model_version": "1.1.0",
+                "parent_experiment_id": parent_metadata.experiment_id,
+            }
+        ),
+    )
+
+    assert child_metadata.model_version == "1.1.0"
+    assert child_metadata.parent_experiment_id == parent_metadata.experiment_id
+
+    restored = artifact_store.verify("classification-child-001")
+
+    assert restored.model_version == "1.1.0"
+    assert restored.parent_experiment_id == "classification-parent-001"
+
+
+def test_store_persists_parent_experiment_id_in_metadata_json(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-parent-001",
+                "model_version": "1.0.0",
+            }
+        ),
+    )
+
+    child_metadata = artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-child-001",
+                "model_version": "1.1.0",
+                "parent_experiment_id": "classification-parent-001",
+            }
+        ),
+    )
+
+    metadata_path = (
+        artifact_store.root / child_metadata.experiment_id / METADATA_FILENAME
+    )
+
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+    assert payload["parent_experiment_id"] == "classification-parent-001"
+
+
+def test_store_rejects_missing_parent_artifact(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+    child_id = "classification-child-001"
+
+    with pytest.raises(ArtifactNotFoundError):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "experiment_id": child_id,
+                    "parent_experiment_id": "missing-parent-001",
+                }
+            ),
+        )
+
+    assert not (artifact_store.root / child_id).exists()
+
+
+def test_store_rejects_parent_artifact_with_different_task_type(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-parent-001",
+                "task_type": "classification",
+            }
+        ),
+    )
+
+    with pytest.raises(ValueError, match="mesmo tipo de tarefa"):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "experiment_id": "regression-child-001",
+                    "task_type": "regression",
+                    "parent_experiment_id": "classification-parent-001",
+                }
+            ),
+        )
+
+    assert not (artifact_store.root / "regression-child-001").exists()
+
+
+def test_store_rejects_corrupted_parent_artifact(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    parent_metadata = artifact_store.save_model(
+        model,
+        **(
+            make_save_arguments()
+            | {
+                "experiment_id": "classification-parent-001",
+            }
+        ),
+    )
+
+    parent_model_path = (
+        artifact_store.root / parent_metadata.experiment_id / ARTIFACT_FILENAME
+    )
+
+    # Mantém o tamanho original para que a verificação alcance o SHA-256.
+    parent_model_path.write_bytes(b"x" * parent_metadata.artifact_size_bytes)
+
+    with pytest.raises(ArtifactIntegrityError, match="SHA-256"):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "experiment_id": "classification-child-001",
+                    "parent_experiment_id": parent_metadata.experiment_id,
+                }
+            ),
+        )
+
+    assert not (artifact_store.root / "classification-child-001").exists()
+
+
+def test_store_rejects_self_parent_before_publication(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+    experiment_id = "classification-test-001"
+
+    with pytest.raises(ValueError, match="não pode ser igual"):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "parent_experiment_id": experiment_id,
+                }
+            ),
+        )
+
+    assert not (artifact_store.root / experiment_id).exists()
+
+
+def test_store_saves_parentless_model_without_lineage(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    metadata = artifact_store.save_model(
+        model,
+        **make_save_arguments(),
+    )
+
+    assert metadata.parent_experiment_id is None
+    assert metadata.model_version is None
 
 
 def test_store_does_not_overwrite_existing_experiment(
@@ -714,9 +1250,102 @@ def test_store_rejects_invalid_random_seed(
         )
 
 
+@pytest.mark.parametrize(
+    "invalid_model_version",
+    [
+        "v1",
+        "1",
+        "1.2",
+        "01.2.3",
+    ],
+)
+def test_store_rejects_invalid_model_version(
+    artifact_store,
+    fitted_model_and_data,
+    invalid_model_version,
+):
+    model, _, _ = fitted_model_and_data
+
+    with pytest.raises(ValueError, match="model_version"):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "model_version": invalid_model_version,
+                }
+            ),
+        )
+
+
+def test_store_rejects_invalid_parent_experiment_id(
+    artifact_store,
+    fitted_model_and_data,
+):
+    model, _, _ = fitted_model_and_data
+
+    with pytest.raises(ValueError, match="experiment_id"):
+        artifact_store.save_model(
+            model,
+            **(
+                make_save_arguments()
+                | {
+                    "parent_experiment_id": "../outside",
+                }
+            ),
+        )
+
+
 # ---------------------------------------------------------------------------
-# Leitura e verificação de integridade
+# Leitura e compatibilidade de metadados históricos
 # ---------------------------------------------------------------------------
+
+
+def test_store_loads_legacy_metadata_version_1(
+    saved_artifact,
+):
+    store, metadata = saved_artifact
+
+    metadata_path = store.root / metadata.experiment_id / METADATA_FILENAME
+
+    payload = metadata.to_dict()
+    payload["schema_version"] = 1
+    payload.pop("model_version", None)
+    payload.pop("parent_experiment_id", None)
+
+    metadata_path.write_text(
+        json.dumps(payload),
+        encoding="utf-8",
+    )
+
+    restored = store.load_metadata(metadata.experiment_id)
+
+    assert restored.schema_version == 1
+    assert restored.model_version is None
+    assert restored.parent_experiment_id is None
+
+
+def test_store_verifies_legacy_metadata_version_1(
+    saved_artifact,
+):
+    store, metadata = saved_artifact
+
+    metadata_path = store.root / metadata.experiment_id / METADATA_FILENAME
+
+    payload = metadata.to_dict()
+    payload["schema_version"] = 1
+    payload.pop("model_version", None)
+    payload.pop("parent_experiment_id", None)
+
+    metadata_path.write_text(
+        json.dumps(payload),
+        encoding="utf-8",
+    )
+
+    restored = store.verify(metadata.experiment_id)
+
+    assert restored.schema_version == 1
+    assert restored.artifact_sha256 == metadata.artifact_sha256
 
 
 def test_store_loads_metadata(

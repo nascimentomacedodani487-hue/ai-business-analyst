@@ -31,6 +31,9 @@ from ai_analyst.ml.schemas import (
 
 EXPERIMENT_ID = "classification-runner-test-001"
 ENGINEERED_EXPERIMENT_ID = "classification-runner-engineered-test-001"
+LINEAGE_CHILD_EXPERIMENT_ID = "classification-runner-lineage-child-001"
+
+EXPECTED_MODEL_VERSION = "1.2.3"
 
 EXPECTED_MODEL_NAMES = (
     "dummy_classifier",
@@ -176,6 +179,41 @@ def completed_experiment(
         "history": history_store,
         "artifacts": artifact_store,
         "root": root,
+    }
+
+
+@pytest.fixture(scope="module")
+def completed_lineage_experiment(
+    delivery_dataset: DeliveryDataset,
+    completed_experiment,
+):
+    """Executa um experimento filho com linhagem real para um pai concluído.
+
+    Reutiliza o mesmo histórico SQLite e o mesmo ArtifactStore do
+    experimento pai. Dessa forma, a publicação do filho precisa validar
+    um artefato pai efetivamente existente e íntegro.
+    """
+
+    history_store = completed_experiment["history"]
+    artifact_store = completed_experiment["artifacts"]
+
+    report = run_cancellation_classification_experiment(
+        experiment_id=LINEAGE_CHILD_EXPERIMENT_ID,
+        dataset=delivery_dataset,
+        history_store=history_store,
+        artifact_store=artifact_store,
+        model_names=EXPECTED_MODEL_NAMES,
+        random_seed=42,
+        n_jobs=1,
+        model_version=EXPECTED_MODEL_VERSION,
+        parent_experiment_id=EXPERIMENT_ID,
+    )
+
+    return {
+        "report": report,
+        "history": history_store,
+        "artifacts": artifact_store,
+        "parent_experiment_id": EXPERIMENT_ID,
     }
 
 
@@ -1205,6 +1243,83 @@ def test_runner_persists_artifact_path_in_history(
 
     assert record.artifact_path == report.artifact_path
     assert record.artifact_path is not None
+
+
+# ---------------------------------------------------------------------------
+# Versionamento e linhagem no histórico
+# ---------------------------------------------------------------------------
+
+
+def test_runner_defaults_model_version_and_parent_to_none(
+    completed_experiment,
+):
+    history = completed_experiment["history"]
+    artifacts = completed_experiment["artifacts"]
+    report = completed_experiment["report"]
+
+    record = history.get_experiment(report.experiment_id)
+    metadata = artifacts.verify(report.experiment_id)
+
+    assert record.config.model_version is None
+    assert record.config.parent_experiment_id is None
+
+    assert metadata.model_version is None
+    assert metadata.parent_experiment_id is None
+
+
+def test_runner_persists_model_version_and_parent_in_history(
+    completed_lineage_experiment,
+):
+    history = completed_lineage_experiment["history"]
+    report = completed_lineage_experiment["report"]
+    parent_experiment_id = completed_lineage_experiment["parent_experiment_id"]
+
+    record = history.get_experiment(report.experiment_id)
+
+    assert record.status is ExperimentStatus.COMPLETED
+
+    assert record.config.model_version == EXPECTED_MODEL_VERSION
+    assert record.config.parent_experiment_id == parent_experiment_id
+
+    parent_record = history.get_experiment(parent_experiment_id)
+
+    assert parent_record.status is ExperimentStatus.COMPLETED
+    assert parent_record.config.task_type is MLTaskType.CLASSIFICATION
+
+
+def test_runner_persists_model_version_and_parent_in_artifact_metadata(
+    completed_lineage_experiment,
+):
+    artifacts = completed_lineage_experiment["artifacts"]
+    report = completed_lineage_experiment["report"]
+    parent_experiment_id = completed_lineage_experiment["parent_experiment_id"]
+
+    metadata = artifacts.verify(report.experiment_id)
+
+    assert metadata.model_version == EXPECTED_MODEL_VERSION
+    assert metadata.parent_experiment_id == parent_experiment_id
+
+
+def test_runner_child_artifact_references_existing_compatible_parent(
+    completed_lineage_experiment,
+):
+    artifacts = completed_lineage_experiment["artifacts"]
+    report = completed_lineage_experiment["report"]
+    parent_experiment_id = completed_lineage_experiment["parent_experiment_id"]
+
+    parent_metadata = artifacts.verify(parent_experiment_id)
+    child_metadata = artifacts.verify(report.experiment_id)
+
+    assert parent_metadata.experiment_id == parent_experiment_id
+    assert child_metadata.experiment_id == report.experiment_id
+
+    assert parent_metadata.task_type == MLTaskType.CLASSIFICATION.value
+    assert child_metadata.task_type == parent_metadata.task_type
+
+    assert child_metadata.parent_experiment_id == parent_metadata.experiment_id
+
+    assert parent_metadata.artifact_sha256
+    assert child_metadata.artifact_sha256
 
 
 # ---------------------------------------------------------------------------

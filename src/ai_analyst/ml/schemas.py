@@ -8,6 +8,7 @@ Este módulo não depende de scikit-learn ou statsmodels.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -15,6 +16,18 @@ from math import isfinite
 from typing import Any
 
 from .serialization import freeze_json_value, json_safe
+
+_SUPPORTED_DATASET_VERSIONS = frozenset({"v1", "v2"})
+
+# Versão semântica: MAJOR.MINOR.PATCH, com pré-lançamento e build opcionais.
+_MODEL_VERSION_PATTERN = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+# Mantém o mesmo padrão de identificadores utilizado pelos runners de ML.
+_EXPERIMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class MLTaskType(StrEnum):
@@ -93,6 +106,46 @@ def _optional_text(value: Any, field_name: str) -> str | None:
 
     normalized = value.strip()
     return normalized or None
+
+
+def _optional_dataset_version(value: Any) -> str | None:
+    """Valida a versão opcional do dataset associada ao experimento.
+
+    None é permitido para manter a compatibilidade com experimentos
+    históricos que não registravam explicitamente a versão do dataset.
+    """
+
+    normalized = _optional_text(value, "dataset_version")
+
+    if normalized is not None and normalized not in _SUPPORTED_DATASET_VERSIONS:
+        allowed_values = ", ".join(sorted(_SUPPORTED_DATASET_VERSIONS))
+        raise ValueError(
+            f"'dataset_version' inválida: {normalized!r}. "
+            f"Versões permitidas: {allowed_values}."
+        )
+
+    return normalized
+
+
+def _optional_model_version(value: Any) -> str | None:
+    """Valida a versão semântica opcional de um modelo.
+
+    O formato esperado é MAJOR.MINOR.PATCH, com identificadores
+    opcionais de pré-lançamento e build.
+
+    None é permitido para manter compatibilidade com experimentos
+    históricos e configurações que ainda não registram versão do modelo.
+    """
+
+    normalized = _optional_text(value, "model_version")
+
+    if normalized is not None and not _MODEL_VERSION_PATTERN.fullmatch(normalized):
+        raise ValueError(
+            "'model_version' deve seguir o formato semântico "
+            "MAJOR.MINOR.PATCH, com pré-lançamento e build opcionais."
+        )
+
+    return normalized
 
 
 def _coerce_enum(
@@ -262,6 +315,9 @@ class MLExperimentConfig:
     code_version: str | None = None
     hyperparameters: Mapping[str, Any] = field(default_factory=dict)
     allow_retrospective_features: bool = False
+    dataset_version: str | None = None
+    model_version: str | None = None
+    parent_experiment_id: str | None = None
 
     def __post_init__(self) -> None:
         text_fields = (
@@ -306,6 +362,41 @@ class MLExperimentConfig:
             self,
             "code_version",
             _optional_text(self.code_version, "code_version"),
+        )
+
+        object.__setattr__(
+            self,
+            "dataset_version",
+            _optional_dataset_version(self.dataset_version),
+        )
+
+        object.__setattr__(
+            self,
+            "model_version",
+            _optional_model_version(self.model_version),
+        )
+
+        normalized_parent_id = _optional_text(
+            self.parent_experiment_id,
+            "parent_experiment_id",
+        )
+
+        if normalized_parent_id is not None:
+            if not _EXPERIMENT_ID_PATTERN.fullmatch(normalized_parent_id):
+                raise ValueError(
+                    "'parent_experiment_id' deve seguir o formato "
+                    "de identificador de experimento suportado."
+                )
+
+            if normalized_parent_id == self.experiment_id:
+                raise ValueError(
+                    "'parent_experiment_id' não pode ser igual a 'experiment_id'."
+                )
+
+        object.__setattr__(
+            self,
+            "parent_experiment_id",
+            normalized_parent_id,
         )
 
         if (

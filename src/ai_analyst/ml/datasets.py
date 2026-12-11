@@ -1,15 +1,21 @@
 """Carregamento, validação e identificação dos datasets de Machine Learning.
 
-O módulo disponibiliza acesso somente leitura ao Synthetic Delivery Dataset v1.
+O módulo disponibiliza acesso somente leitura aos Synthetic Delivery
+Dataset v1 e v2.
 
 Responsabilidades:
-- Carregar as quatro tabelas do DuckDB existente.
+- Carregar as quatro tabelas do DuckDB selecionado.
 - Validar schema, chaves primárias e relacionamentos.
 - Verificar invariantes estruturais, temporais e semânticos.
 - Calcular fingerprints SHA-256 reproduzíveis por tabela e globalmente.
-- Expor os dados e metadados para os demais componentes de ML.
+- Identificar explicitamente a versão do dataset.
+- Verificar manifestos contra o conteúdo efetivamente carregado.
+- Expor dados e metadados para os demais componentes de ML.
 
-Este módulo não cria, modifica ou reconstrói o banco de dados.
+A função load_delivery_dataset() preserva a v1 como padrão.
+Para selecionar a v2, utilize load_delivery_dataset(version="v2").
+
+Este módulo não cria, modifica ou reconstrói bancos de dados.
 Não realiza treinamento ou pré-processamento de modelos.
 """
 
@@ -30,12 +36,31 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ai_analyst.data.db import DEFAULT_DB_PATH, connect_readonly
-from ai_analyst.data.generate import CATEGORIES, CITIES, PAYMENTS, VEHICLES
+from ai_analyst.data.db import (
+    DEFAULT_DB_PATH,
+    DEFAULT_DB_V2_PATH,
+    connect_readonly,
+)
+from ai_analyst.data.generate import (
+    CATEGORIES,
+    CITIES,
+    GENERATOR_VERSION_V2,
+    PAYMENTS,
+    VEHICLES,
+)
 from ai_analyst.data.schema import COLUMN_DOCS, TABLE_DOCS
 
 DATASET_NAME = "Synthetic Delivery Dataset"
-DATASET_VERSION = "v1"
+DATASET_V1_VERSION = "v1"
+DATASET_V2_VERSION = "v2"
+
+# Mantém o contrato histórico para consumidores que importam DATASET_VERSION.
+DATASET_VERSION = DATASET_V1_VERSION
+SUPPORTED_DATASET_VERSIONS = (
+    DATASET_V1_VERSION,
+    DATASET_V2_VERSION,
+)
+
 DATASET_PERIOD = "2025"
 
 LEGACY_FINGERPRINT_ALGORITHM = "sha256-canonical-v1"
@@ -45,6 +70,19 @@ SUPPORTED_FINGERPRINT_ALGORITHMS = (
     LEGACY_FINGERPRINT_ALGORITHM,
     FINGERPRINT_ALGORITHM,
 )
+
+DEFAULT_MANIFEST_PATH = Path("data") / "dataset_manifest.json"
+DEFAULT_MANIFEST_V2_PATH = Path("data") / "dataset_manifest_v2.json"
+
+MANIFEST_SCHEMA_VERSION_BY_DATASET = {
+    DATASET_V1_VERSION: 1,
+    DATASET_V2_VERSION: 2,
+}
+
+GENERATOR_FUNCTION_BY_DATASET = {
+    DATASET_V1_VERSION: "generate_tables",
+    DATASET_V2_VERSION: "generate_tables_v2",
+}
 
 TABLE_NAMES = tuple(TABLE_DOCS)
 
@@ -61,14 +99,14 @@ FOREIGN_KEYS: tuple[tuple[str, str, str, str], ...] = (
     ("orders", "courier_id", "couriers", "courier_id"),
 )
 
-# Domínios categóricos definidos pelo gerador Synthetic Delivery Dataset v1.
+# Domínios categóricos definidos pelos geradores Synthetic Delivery.
 VALID_CITIES = frozenset(CITIES)
 VALID_CATEGORIES = frozenset(CATEGORIES)
 VALID_VEHICLES = frozenset(VEHICLES)
 VALID_PAYMENT_METHODS = frozenset(PAYMENTS)
 VALID_ORDER_STATUSES = frozenset({"delivered", "canceled"})
 
-# Limites numéricos do gerador v1.
+# Limites numéricos compartilhados pelas versões atuais.
 MIN_AVG_RATING = 3.0
 MAX_AVG_RATING = 5.0
 
@@ -92,7 +130,6 @@ MIN_DELIVERY_MINUTES = 0.0
 MIN_CUSTOMER_RATING = 1
 MAX_CUSTOMER_RATING = 5
 
-# A seed do gerador utiliza inteiros entre 0 (inclusive) e 1095 (exclusive).
 CUSTOMER_SIGNUP_START = pd.Timestamp("2022-01-01")
 CUSTOMER_SIGNUP_END = pd.Timestamp("2024-12-30")
 
@@ -101,15 +138,12 @@ DATASET_END_EXCLUSIVE = pd.Timestamp("2026-01-01")
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
-# Datas civis devem ser identificadas pela sua semântica lógica,
-# independentemente da representação física produzida pelo pandas.
 _LOGICAL_DATE_COLUMNS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "customers": frozenset({"signup_date"}),
     }
 )
 
-# Campos que podem possuir valores nulos segundo o gerador v1.
 _ALLOWED_NULL_COLUMNS = frozenset(
     {
         ("orders", "delivery_minutes"),
@@ -117,7 +151,6 @@ _ALLOWED_NULL_COLUMNS = frozenset(
     }
 )
 
-# Colunas identificadoras que devem possuir valores inteiros positivos.
 IDENTIFIER_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "restaurants": ("restaurant_id",),
@@ -144,6 +177,53 @@ class DatasetValidationError(ValueError):
 
 class DatasetIntegrityError(DatasetValidationError):
     """Erro de integridade nas chaves ou nos valores do dataset."""
+
+
+# ---------------------------------------------------------------------------
+# Identificação de versões e caminhos
+# ---------------------------------------------------------------------------
+
+
+def _normalize_dataset_version(value: str) -> str:
+    """Valida e normaliza a identidade da versão do dataset."""
+
+    if not isinstance(value, str):
+        raise TypeError("'version' deve ser uma string.")
+
+    normalized = value.strip()
+
+    if normalized not in SUPPORTED_DATASET_VERSIONS:
+        allowed = ", ".join(SUPPORTED_DATASET_VERSIONS)
+        raise ValueError(
+            f"Versão de dataset não suportada: {value!r}. "
+            f"Valores permitidos: {allowed}."
+        )
+
+    return normalized
+
+
+def _default_database_path(version: str) -> Path:
+    """Retorna o banco padrão associado à versão solicitada."""
+
+    if version == DATASET_V1_VERSION:
+        return DEFAULT_DB_PATH
+
+    if version == DATASET_V2_VERSION:
+        return DEFAULT_DB_V2_PATH
+
+    raise ValueError(f"Versão de dataset não suportada: {version!r}.")
+
+
+def _default_manifest_path(version: str) -> Path:
+    """Retorna o manifesto padrão associado à versão solicitada."""
+
+    if version == DATASET_V1_VERSION:
+        return DEFAULT_MANIFEST_PATH
+
+    if version == DATASET_V2_VERSION:
+        return DEFAULT_MANIFEST_V2_PATH
+
+    raise ValueError(f"Versão de dataset não suportada: {version!r}.")
 
 
 # ---------------------------------------------------------------------------
@@ -183,14 +263,22 @@ def _canonical_json_bytes(value: Any) -> bytes:
 def _calculate_global_fingerprint(
     table_fingerprints: Mapping[str, str],
     algorithm: str,
+    *,
+    dataset_version: str = DATASET_VERSION,
 ) -> str:
-    """Calcula o hash global a partir dos fingerprints individuais."""
+    """Calcula o hash global a partir da identidade e dos hashes das tabelas.
+
+    A versão v1 mantém exatamente o cabeçalho histórico.
+    A versão v2 utiliza o mesmo algoritmo e incorpora sua identidade lógica.
+    """
+
+    normalized_version = _normalize_dataset_version(dataset_version)
 
     global_digest = hashlib.sha256()
 
     global_header = {
         "dataset_name": DATASET_NAME,
-        "dataset_version": DATASET_VERSION,
+        "dataset_version": normalized_version,
         "period": DATASET_PERIOD,
         "fingerprint_algorithm": algorithm,
         "tables": TABLE_NAMES,
@@ -238,8 +326,6 @@ class DatasetFingerprint:
 
         normalized_hashes = dict(self.table_sha256)
 
-        # Validar os valores antes da quantidade de tabelas preserva
-        # o contrato das mensagens de erro da versão anterior.
         for table_name, fingerprint in normalized_hashes.items():
             if not isinstance(table_name, str) or not table_name.strip():
                 raise ValueError(
@@ -280,13 +366,14 @@ class DatasetMetadata:
     fingerprint_algorithm: str
     table_fingerprints: Mapping[str, str]
     row_counts: Mapping[str, int]
+    generator_version: str | None = None
 
     def __post_init__(self) -> None:
         if self.name != DATASET_NAME:
             raise ValueError(f"'name' deve identificar o dataset {DATASET_NAME!r}.")
 
-        if self.version != DATASET_VERSION:
-            raise ValueError(f"'version' não suportada: {self.version!r}.")
+        normalized_version = _normalize_dataset_version(self.version)
+        object.__setattr__(self, "version", normalized_version)
 
         if self.period != DATASET_PERIOD:
             raise ValueError(f"'period' deve ser {DATASET_PERIOD!r}.")
@@ -341,12 +428,23 @@ class DatasetMetadata:
 
             normalized_counts[table_name] = int(count)
 
+        generator_version = self.generator_version
+
+        if generator_version is not None:
+            if not isinstance(generator_version, str) or not generator_version.strip():
+                raise ValueError(
+                    "'generator_version' deve ser uma string não vazia ou None."
+                )
+
+            generator_version = generator_version.strip()
+
         # Quando o metadata contém as quatro tabelas, o hash global
-        # também pode ser conferido a partir dos hashes individuais.
+        # pode ser conferido a partir dos hashes individuais.
         if set(normalized_hashes) == set(TABLE_NAMES):
             expected_fingerprint = _calculate_global_fingerprint(
                 normalized_hashes,
                 self.fingerprint_algorithm,
+                dataset_version=normalized_version,
             )
 
             if self.fingerprint != expected_fingerprint:
@@ -365,6 +463,12 @@ class DatasetMetadata:
             self,
             "row_counts",
             MappingProxyType(normalized_counts),
+        )
+
+        object.__setattr__(
+            self,
+            "generator_version",
+            generator_version,
         )
 
 
@@ -808,9 +912,8 @@ def validate_delivery_tables(
 
     Não modifica os DataFrames recebidos.
 
-    A função valida as regras do contrato v1, mas não exige as contagens
-    completas da produção. Datasets menores gerados pelo mesmo contrato
-    continuam válidos para testes e experimentos.
+    Datasets menores gerados pelo mesmo contrato continuam válidos
+    para testes e experimentos.
     """
 
     if not isinstance(tables, Mapping):
@@ -1158,8 +1261,8 @@ def _canonical_scalar(value: Any) -> list[Any]:
     """Converte um valor escalar em representação JSON tipada e estável.
 
     Esta implementação corresponde ao algoritmo histórico
-    sha256-canonical-v1. Deve permanecer estável para permitir a
-    reprodução de fingerprints anteriormente registrados.
+    sha256-canonical-v1. Deve permanecer estável para reproduzir
+    fingerprints anteriormente registrados.
     """
 
     if value is None or value is pd.NA or value is pd.NaT:
@@ -1340,26 +1443,28 @@ def calculate_dataset_fingerprint(
     tables: Mapping[str, pd.DataFrame],
     *,
     algorithm: str = FINGERPRINT_ALGORITHM,
+    dataset_version: str = DATASET_VERSION,
 ) -> DatasetFingerprint:
     """Calcula fingerprints SHA-256 por tabela e para o dataset inteiro.
 
     A função valida o contrato antes de calcular os hashes.
 
-    A identidade é determinada pelo conteúdo lógico das tabelas, não pelo
-    caminho, tamanho ou data de modificação do arquivo DuckDB.
+    A identidade é determinada pelo conteúdo lógico das tabelas e pela
+    versão declarada do dataset, não pelo caminho ou pelas propriedades
+    físicas do arquivo DuckDB.
 
     Args:
         tables: Mapeamento das quatro tabelas do dataset.
-        algorithm: Algoritmo de fingerprint a utilizar. O padrão é
-            sha256-canonical-v2. A versão v1 permanece disponível para
-            reproduzir fingerprints históricos.
+        algorithm: Algoritmo de fingerprint. Padrão sha256-canonical-v2.
+        dataset_version: Identidade lógica do dataset, v1 ou v2.
+            O padrão v1 preserva os resultados históricos.
 
     Returns:
-        DatasetFingerprint com hash global e hashes individuais das tabelas.
+        DatasetFingerprint com hash global e hashes individuais.
 
     Raises:
-        ValueError: Se o algoritmo solicitado não for suportado.
-        DatasetValidationError: Se a estrutura ou o conteúdo forem inválidos.
+        ValueError: Se algoritmo ou versão não forem suportados.
+        DatasetValidationError: Se a estrutura ou conteúdo forem inválidos.
     """
 
     if algorithm not in SUPPORTED_FINGERPRINT_ALGORITHMS:
@@ -1369,6 +1474,8 @@ def calculate_dataset_fingerprint(
             f"Algoritmo de fingerprint não suportado: {algorithm!r}. "
             f"Valores permitidos: {allowed}."
         )
+
+    normalized_version = _normalize_dataset_version(dataset_version)
 
     validate_delivery_tables(tables)
 
@@ -1384,6 +1491,7 @@ def calculate_dataset_fingerprint(
     global_fingerprint = _calculate_global_fingerprint(
         table_fingerprints,
         algorithm,
+        dataset_version=normalized_version,
     )
 
     return DatasetFingerprint(
@@ -1393,37 +1501,538 @@ def calculate_dataset_fingerprint(
 
 
 # ---------------------------------------------------------------------------
+# Carregamento e validação dos manifestos
+# ---------------------------------------------------------------------------
+
+
+def _reject_duplicate_manifest_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas em manifestos."""
+
+    result: dict[str, Any] = {}
+
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada: {key!r}.")
+
+        result[key] = value
+
+    return result
+
+
+def _reject_manifest_constant(value: str) -> Any:
+    """Rejeita valores NaN e Infinity não permitidos em JSON estrito."""
+
+    raise ValueError(f"Constante JSON não permitida: {value}.")
+
+
+def _load_manifest(path: Path) -> dict[str, Any]:
+    """Carrega um manifesto e valida sua estrutura JSON básica."""
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Manifesto do dataset não encontrado: {path}")
+
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            manifest = json.load(
+                file,
+                parse_constant=_reject_manifest_constant,
+                object_pairs_hook=_reject_duplicate_manifest_keys,
+            )
+
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise DatasetIntegrityError(
+            f"Não foi possível interpretar o manifesto do dataset: {path}."
+        ) from exc
+
+    if not isinstance(manifest, dict):
+        raise DatasetIntegrityError(
+            "O manifesto do dataset precisa ser um objeto JSON."
+        )
+
+    return manifest
+
+
+def _require_manifest_mapping(
+    manifest: Mapping[str, Any],
+    field_name: str,
+) -> Mapping[str, Any]:
+    """Obtém uma seção obrigatória do manifesto."""
+
+    value = manifest.get(field_name)
+
+    if not isinstance(value, Mapping):
+        raise DatasetIntegrityError(
+            f"A seção '{field_name}' do manifesto deve ser um objeto."
+        )
+
+    return value
+
+
+def _manifest_database_path(
+    manifest_path: Path,
+    storage_path: str,
+) -> Path:
+    """Resolve o caminho registrado no manifesto.
+
+    Os caminhos relativos são interpretados a partir da raiz do repositório,
+    considerando o padrão de armazenamento em <raiz>/data/.
+    """
+
+    if not isinstance(storage_path, str) or not storage_path.strip():
+        raise DatasetIntegrityError(
+            "O manifesto precisa declarar um caminho de armazenamento válido."
+        )
+
+    declared_path = Path(storage_path).expanduser()
+
+    if declared_path.is_absolute():
+        return declared_path.resolve()
+
+    repository_root = manifest_path.resolve().parent.parent
+    return (repository_root / declared_path).resolve()
+
+
+def _validate_manifest_storage(
+    storage: Mapping[str, Any],
+    manifest_path: Path,
+    database_path: Path,
+) -> None:
+    """Confere formato e caminho físico declarado pelo manifesto."""
+
+    if storage.get("format") != "DuckDB":
+        raise DatasetIntegrityError(
+            "O formato de armazenamento do manifesto deve ser DuckDB."
+        )
+
+    declared_path = _manifest_database_path(
+        manifest_path,
+        storage.get("path"),
+    )
+
+    if declared_path != database_path.resolve():
+        raise DatasetIntegrityError(
+            "O caminho do DuckDB não corresponde ao caminho registrado no manifesto."
+        )
+
+
+def _validate_manifest_identity(
+    manifest: Mapping[str, Any],
+    *,
+    dataset_version: str,
+) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
+    """Valida identidade, versão de estrutura e origem do manifesto."""
+
+    expected_schema_version = MANIFEST_SCHEMA_VERSION_BY_DATASET[dataset_version]
+
+    manifest_schema_version = manifest.get("manifest_schema_version")
+
+    if (
+        isinstance(manifest_schema_version, bool)
+        or not isinstance(manifest_schema_version, int)
+        or manifest_schema_version != expected_schema_version
+    ):
+        raise DatasetIntegrityError(
+            "A versão da estrutura do manifesto não corresponde "
+            f"ao dataset {dataset_version}."
+        )
+
+    dataset = _require_manifest_mapping(manifest, "dataset")
+    generation = _require_manifest_mapping(manifest, "generation")
+    storage = _require_manifest_mapping(manifest, "storage")
+
+    if dataset.get("name") != DATASET_NAME:
+        raise DatasetIntegrityError("O nome do dataset no manifesto é incompatível.")
+
+    if dataset.get("version") != dataset_version:
+        raise DatasetIntegrityError(
+            "A versão do dataset no manifesto não corresponde à versão solicitada."
+        )
+
+    if dataset.get("period") != DATASET_PERIOD:
+        raise DatasetIntegrityError("O período do dataset no manifesto é incompatível.")
+
+    if generation.get("module") != "ai_analyst.data.generate":
+        raise DatasetIntegrityError(
+            "O módulo gerador registrado no manifesto é incompatível."
+        )
+
+    expected_function = GENERATOR_FUNCTION_BY_DATASET[dataset_version]
+
+    if generation.get("function") != expected_function:
+        raise DatasetIntegrityError(
+            "A função geradora registrada no manifesto é incompatível."
+        )
+
+    if generation.get("source_file") != "src/ai_analyst/data/generate.py":
+        raise DatasetIntegrityError(
+            "O arquivo gerador registrado no manifesto é incompatível."
+        )
+
+    if dataset_version == DATASET_V2_VERSION:
+        if dataset.get("generator_version") != GENERATOR_VERSION_V2:
+            raise DatasetIntegrityError(
+                "A versão do gerador declarada no manifesto v2 é incompatível."
+            )
+
+        if generation.get("generator_version") != GENERATOR_VERSION_V2:
+            raise DatasetIntegrityError(
+                "A versão do gerador na seção generation é incompatível."
+            )
+
+    return dataset, generation, storage
+
+
+def _validate_manifest_generation_parameters(
+    generation: Mapping[str, Any],
+    row_counts: Mapping[str, int],
+) -> None:
+    """Valida os parâmetros de geração registrados no manifesto."""
+
+    parameters = generation.get("parameters")
+
+    if not isinstance(parameters, Mapping):
+        raise DatasetIntegrityError(
+            "A seção 'generation.parameters' deve ser um objeto."
+        )
+
+    seed = parameters.get("seed")
+    n_orders = parameters.get("n_orders")
+
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise DatasetIntegrityError(
+            "A seed registrada no manifesto precisa ser um inteiro não negativo."
+        )
+
+    if isinstance(n_orders, bool) or not isinstance(n_orders, int) or n_orders <= 0:
+        raise DatasetIntegrityError(
+            "A quantidade de pedidos registrada no manifesto é inválida."
+        )
+
+    if n_orders != row_counts.get("orders"):
+        raise DatasetIntegrityError(
+            "A quantidade de pedidos do manifesto não corresponde "
+            "à contagem efetiva da tabela orders."
+        )
+
+
+def _validate_manifest_counts(
+    manifest: Mapping[str, Any],
+    tables: Mapping[str, pd.DataFrame],
+) -> dict[str, int]:
+    """Confere as contagens de linhas e de status contra as tabelas."""
+
+    manifest_counts = _require_manifest_mapping(manifest, "row_counts")
+
+    actual_counts = {table_name: len(tables[table_name]) for table_name in TABLE_NAMES}
+
+    normalized_manifest_counts: dict[str, int] = {}
+
+    for table_name, count in manifest_counts.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise DatasetIntegrityError(
+                f"A contagem registrada para '{table_name}' é inválida."
+            )
+
+        normalized_manifest_counts[table_name] = count
+
+    if normalized_manifest_counts != actual_counts:
+        raise DatasetIntegrityError(
+            "As contagens de registros do DuckDB não correspondem "
+            "às contagens registradas no manifesto."
+        )
+
+    if set(normalized_manifest_counts) != set(TABLE_NAMES):
+        raise DatasetIntegrityError(
+            "O manifesto não contém as contagens das quatro tabelas."
+        )
+
+    manifest_status_counts = _require_manifest_mapping(
+        manifest,
+        "order_status_counts",
+    )
+
+    actual_status_counts = {
+        str(status): int(count)
+        for status, count in (
+            tables["orders"]["status"].value_counts().sort_index().items()
+        )
+    }
+
+    normalized_status_counts: dict[str, int] = {}
+
+    for status, count in manifest_status_counts.items():
+        if (
+            not isinstance(status, str)
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 0
+        ):
+            raise DatasetIntegrityError(
+                "A distribuição de status registrada no manifesto é inválida."
+            )
+
+        normalized_status_counts[status] = count
+
+    if normalized_status_counts != actual_status_counts:
+        raise DatasetIntegrityError(
+            "A distribuição de status do DuckDB não corresponde "
+            "à distribuição registrada no manifesto."
+        )
+
+    return normalized_manifest_counts
+
+
+def _validate_manifest_fingerprints(
+    manifest: Mapping[str, Any],
+    calculated_fingerprint: DatasetFingerprint,
+    *,
+    dataset_version: str,
+) -> str:
+    """Confere algoritmo, fingerprints individuais e hash global."""
+
+    fingerprints = _require_manifest_mapping(manifest, "fingerprints")
+
+    algorithm = fingerprints.get("algorithm")
+
+    if algorithm not in SUPPORTED_FINGERPRINT_ALGORITHMS:
+        raise DatasetIntegrityError(
+            "O algoritmo de fingerprint registrado no manifesto não é suportado."
+        )
+
+    # O fingerprint recebido precisa ter sido calculado com o algoritmo
+    # declarado no manifesto. Esta comparação é feita pelo chamador.
+    global_hash = fingerprints.get("global_sha256")
+
+    try:
+        _validate_sha256(global_hash, "fingerprints.global_sha256")
+    except ValueError as exc:
+        raise DatasetIntegrityError(
+            "O manifesto contém um fingerprint global inválido."
+        ) from exc
+
+    manifest_table_hashes = fingerprints.get("tables")
+
+    if not isinstance(manifest_table_hashes, Mapping):
+        raise DatasetIntegrityError("A seção 'fingerprints.tables' deve ser um objeto.")
+
+    if set(manifest_table_hashes) != set(TABLE_NAMES):
+        raise DatasetIntegrityError(
+            "O manifesto precisa conter fingerprints das quatro tabelas."
+        )
+
+    normalized_table_hashes: dict[str, str] = {}
+
+    for table_name, value in manifest_table_hashes.items():
+        try:
+            normalized_table_hashes[table_name] = _validate_sha256(
+                value,
+                f"fingerprints.tables.{table_name}",
+            )
+        except ValueError as exc:
+            raise DatasetIntegrityError(
+                f"O fingerprint da tabela '{table_name}' é inválido."
+            ) from exc
+
+    if dict(calculated_fingerprint.table_sha256) != normalized_table_hashes:
+        raise DatasetIntegrityError(
+            "Os fingerprints individuais do DuckDB não correspondem "
+            "aos fingerprints registrados no manifesto."
+        )
+
+    expected_global = _calculate_global_fingerprint(
+        normalized_table_hashes,
+        algorithm,
+        dataset_version=dataset_version,
+    )
+
+    if global_hash != expected_global:
+        raise DatasetIntegrityError(
+            "O fingerprint global registrado no manifesto não corresponde "
+            "aos fingerprints individuais."
+        )
+
+    if calculated_fingerprint.sha256 != global_hash:
+        raise DatasetIntegrityError(
+            "O fingerprint global calculado a partir do DuckDB não "
+            "corresponde ao manifesto."
+        )
+
+    return algorithm
+
+
+def _verify_manifest(
+    manifest_path: Path,
+    database_path: Path,
+    tables: Mapping[str, pd.DataFrame],
+    *,
+    dataset_version: str,
+) -> tuple[str, str | None, dict[str, int]]:
+    """Valida completamente o manifesto contra o DuckDB carregado.
+
+    Returns:
+        Tupla com algoritmo, versão do gerador e contagens efetivas.
+    """
+
+    manifest = _load_manifest(manifest_path)
+
+    dataset, generation, storage = _validate_manifest_identity(
+        manifest,
+        dataset_version=dataset_version,
+    )
+
+    _validate_manifest_storage(
+        storage,
+        manifest_path,
+        database_path,
+    )
+
+    row_counts = _validate_manifest_counts(
+        manifest,
+        tables,
+    )
+
+    _validate_manifest_generation_parameters(
+        generation,
+        row_counts,
+    )
+
+    fingerprints = _require_manifest_mapping(manifest, "fingerprints")
+    algorithm = fingerprints.get("algorithm")
+
+    if algorithm not in SUPPORTED_FINGERPRINT_ALGORITHMS:
+        raise DatasetIntegrityError(
+            "O algoritmo de fingerprint registrado no manifesto não é suportado."
+        )
+
+    calculated_fingerprint = calculate_dataset_fingerprint(
+        tables,
+        algorithm=algorithm,
+        dataset_version=dataset_version,
+    )
+
+    validated_algorithm = _validate_manifest_fingerprints(
+        manifest,
+        calculated_fingerprint,
+        dataset_version=dataset_version,
+    )
+
+    generator_version = generation.get(
+        "generator_version",
+        dataset.get("generator_version"),
+    )
+
+    if generator_version is not None:
+        if not isinstance(generator_version, str) or not generator_version.strip():
+            raise DatasetIntegrityError("A versão do gerador no manifesto é inválida.")
+
+        generator_version = generator_version.strip()
+
+    return validated_algorithm, generator_version, row_counts
+
+
+# ---------------------------------------------------------------------------
 # Carregamento somente leitura
 # ---------------------------------------------------------------------------
 
 
 def load_delivery_dataset(
-    path: str | Path = DEFAULT_DB_PATH,
+    path: str | Path | None = None,
+    *,
+    version: str = DATASET_V1_VERSION,
+    manifest_path: str | Path | None = None,
 ) -> DeliveryDataset:
-    """Carrega e valida o Synthetic Delivery Dataset existente.
+    """Carrega e valida um Synthetic Delivery Dataset existente.
 
-    A conexão é aberta exclusivamente por connect_readonly(), que já aplica
-    as restrições de segurança do projeto.
+    A v1 permanece como versão padrão para compatibilidade.
 
-    Nenhuma tabela é criada, alterada, excluída ou reconstruída.
+    Exemplos:
+        load_delivery_dataset()
+            Carrega a v1 e confere seu manifesto padrão.
+
+        load_delivery_dataset(version="v2")
+            Carrega a v2 e confere seu manifesto padrão.
+
+        load_delivery_dataset(
+            path="data/custom_delivery.duckdb",
+        )
+            Carrega um banco personalizado sob o contrato v1,
+            sem exigir manifesto.
+
+        load_delivery_dataset(
+            path="data/custom_delivery_v2.duckdb",
+            version="v2",
+            manifest_path="data/custom_manifest_v2.json",
+        )
+            Carrega a v2 personalizada e valida seu manifesto.
 
     Args:
-        path: Caminho do arquivo DuckDB existente.
+        path: Caminho do arquivo DuckDB. Se None, seleciona o caminho
+            padrão correspondente à versão.
+        version: Identidade lógica do dataset: v1 ou v2.
+        manifest_path: Caminho opcional do manifesto. Quando informado,
+            a validação do manifesto é obrigatória.
 
     Returns:
         DeliveryDataset contendo cópias independentes das tabelas e
-        os respectivos metadados de rastreabilidade.
+        metadados de rastreabilidade.
 
     Raises:
-        FileNotFoundError: Se o arquivo DuckDB não existir.
+        FileNotFoundError: Se o banco ou manifesto exigido não existir.
         DatasetValidationError: Se o schema ou os dados forem incompatíveis.
+        DatasetIntegrityError: Se o manifesto divergir do banco.
+        ValueError: Se a versão solicitada não for suportada.
         duckdb.Error: Se ocorrer uma falha de leitura do banco.
     """
 
-    database_path = Path(path).expanduser().resolve()
+    normalized_version = _normalize_dataset_version(version)
+
+    if path is not None and not isinstance(path, (str, Path)):
+        raise TypeError("'path' deve ser string, pathlib.Path ou None.")
+
+    if isinstance(path, str) and not path.strip():
+        raise ValueError("'path' não pode estar vazio.")
+
+    if manifest_path is not None and not isinstance(
+        manifest_path,
+        (str, Path),
+    ):
+        raise TypeError("'manifest_path' deve ser string, pathlib.Path ou None.")
+
+    if isinstance(manifest_path, str) and not manifest_path.strip():
+        raise ValueError("'manifest_path' não pode estar vazio.")
+
+    selected_path = (
+        _default_database_path(normalized_version) if path is None else Path(path)
+    )
+
+    database_path = Path(selected_path).expanduser().resolve()
 
     if not database_path.is_file():
         raise FileNotFoundError(f"Banco de dados não encontrado: {database_path}")
+
+    default_path = _default_database_path(normalized_version).expanduser().resolve()
+
+    # A v2 sempre exige manifesto. A v1 exige manifesto quando o caminho
+    # padrão é utilizado. Bancos personalizados da v1 continuam disponíveis
+    # para fixtures e experimentos controlados sem exigir manifesto.
+    should_verify_manifest = (
+        normalized_version == DATASET_V2_VERSION
+        or database_path == default_path
+        or manifest_path is not None
+    )
+
+    selected_manifest_path: Path | None = None
+
+    if should_verify_manifest:
+        selected_manifest_path = (
+            _default_manifest_path(normalized_version)
+            if manifest_path is None
+            else Path(manifest_path)
+        )
+
+        selected_manifest_path = selected_manifest_path.expanduser().resolve()
 
     connection = connect_readonly(database_path)
 
@@ -1455,24 +2064,55 @@ def load_delivery_dataset(
 
     validate_delivery_tables(tables)
 
-    fingerprint = calculate_dataset_fingerprint(
-        tables,
-        algorithm=FINGERPRINT_ALGORITHM,
-    )
+    if selected_manifest_path is not None:
+        algorithm, generator_version, row_counts = _verify_manifest(
+            selected_manifest_path,
+            database_path,
+            tables,
+            dataset_version=normalized_version,
+        )
 
-    row_counts = {
-        table_name: len(dataframe) for table_name, dataframe in tables.items()
-    }
+        fingerprint = calculate_dataset_fingerprint(
+            tables,
+            algorithm=algorithm,
+            dataset_version=normalized_version,
+        )
+
+        name = DATASET_NAME
+        period = DATASET_PERIOD
+
+    else:
+        # Compatibilidade com datasets personalizados v1 utilizados em
+        # testes e experimentos sem manifesto próprio.
+        algorithm = FINGERPRINT_ALGORITHM
+
+        fingerprint = calculate_dataset_fingerprint(
+            tables,
+            algorithm=algorithm,
+            dataset_version=normalized_version,
+        )
+
+        generator_version = (
+            GENERATOR_VERSION_V2 if normalized_version == DATASET_V2_VERSION else None
+        )
+
+        row_counts = {
+            table_name: len(dataframe) for table_name, dataframe in tables.items()
+        }
+
+        name = DATASET_NAME
+        period = DATASET_PERIOD
 
     metadata = DatasetMetadata(
-        name=DATASET_NAME,
-        version=DATASET_VERSION,
-        period=DATASET_PERIOD,
+        name=name,
+        version=normalized_version,
+        period=period,
         source_path=str(database_path),
         fingerprint=fingerprint.sha256,
-        fingerprint_algorithm=FINGERPRINT_ALGORITHM,
+        fingerprint_algorithm=algorithm,
         table_fingerprints=fingerprint.table_sha256,
         row_counts=row_counts,
+        generator_version=generator_version,
     )
 
     return DeliveryDataset(
@@ -1485,9 +2125,16 @@ __all__ = [
     "DATASET_NAME",
     "DATASET_PERIOD",
     "DATASET_VERSION",
+    "DATASET_V1_VERSION",
+    "DATASET_V2_VERSION",
+    "SUPPORTED_DATASET_VERSIONS",
     "FINGERPRINT_ALGORITHM",
     "LEGACY_FINGERPRINT_ALGORITHM",
     "SUPPORTED_FINGERPRINT_ALGORITHMS",
+    "DEFAULT_MANIFEST_PATH",
+    "DEFAULT_MANIFEST_V2_PATH",
+    "MANIFEST_SCHEMA_VERSION_BY_DATASET",
+    "GENERATOR_FUNCTION_BY_DATASET",
     "FOREIGN_KEYS",
     "IDENTIFIER_COLUMNS",
     "PRIMARY_KEYS",

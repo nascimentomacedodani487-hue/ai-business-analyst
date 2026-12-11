@@ -7,6 +7,8 @@ Responsabilidades:
 - Verificar integridade antes de carregar modelos.
 - Publicar diretórios de experimentos por renomeação atômica.
 - Remover artefatos publicados somente após validar sua identidade.
+- Registrar versão semântica e linhagem dos modelos.
+- Preservar compatibilidade com metadados históricos.
 
 Os artefatos são armazenados fora do DuckDB original.
 
@@ -42,7 +44,10 @@ from .serialization import freeze_json_value, json_safe
 
 DEFAULT_ARTIFACTS_DIR = Path("data") / "ml" / "artifacts"
 
-ARTIFACT_METADATA_VERSION = 1
+# Novos artefatos utilizam a versão 2.
+# A versão 1 continua sendo aceita exclusivamente para leitura.
+ARTIFACT_METADATA_VERSION = 2
+_SUPPORTED_ARTIFACT_METADATA_VERSIONS = frozenset({1, 2})
 
 ARTIFACT_FILENAME = "model.joblib"
 METADATA_FILENAME = "metadata.json"
@@ -50,6 +55,13 @@ METADATA_FILENAME = "metadata.json"
 _HASH_PATTERN = re.compile(r"^[a-fA-F0-9]{64}$")
 
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+# Mantém o mesmo formato semântico definido em schemas.py.
+_MODEL_VERSION_PATTERN = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 _RANDOM_SEED_MAX = 2**32 - 1
 
@@ -110,6 +122,54 @@ def _validate_experiment_id(value: str) -> str:
     return identifier
 
 
+def _validate_model_version(value: Any) -> str | None:
+    """Valida a versão semântica opcional de um modelo."""
+
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        raise TypeError("'model_version' deve ser uma string ou None.")
+
+    normalized = value.strip()
+
+    if not normalized:
+        return None
+
+    if not _MODEL_VERSION_PATTERN.fullmatch(normalized):
+        raise ValueError(
+            "'model_version' deve seguir o formato semântico "
+            "MAJOR.MINOR.PATCH, com pré-lançamento e build opcionais."
+        )
+
+    return normalized
+
+
+def _validate_parent_experiment_id(
+    value: Any,
+    experiment_id: str,
+) -> str | None:
+    """Valida o identificador opcional do experimento de origem."""
+
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        raise TypeError("'parent_experiment_id' deve ser uma string ou None.")
+
+    normalized = value.strip()
+
+    if not normalized:
+        return None
+
+    normalized = _validate_experiment_id(normalized)
+
+    if normalized == experiment_id:
+        raise ValueError("'parent_experiment_id' não pode ser igual a 'experiment_id'.")
+
+    return normalized
+
+
 def _validate_random_seed(value: Any) -> int | None:
     """Valida uma semente compatível com os contratos dos modelos."""
 
@@ -166,7 +226,19 @@ def _runtime_environment() -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactMetadata:
-    """Metadados de rastreabilidade de um modelo persistido."""
+    """Metadados de rastreabilidade de um modelo persistido.
+
+    schema_version identifica o formato dos metadados, não a versão
+    semântica do modelo.
+
+    model_version identifica a versão semântica do modelo.
+
+    parent_experiment_id identifica o experimento de origem, quando
+    existe uma relação de linhagem explicitamente registrada.
+
+    Os campos de linhagem são opcionais para permitir compatibilidade
+    com artefatos históricos.
+    """
 
     schema_version: int
     experiment_id: str
@@ -183,12 +255,14 @@ class ArtifactMetadata:
     hyperparameters: Mapping[str, Any]
     random_seed: int | None
     environment: Mapping[str, str]
+    model_version: str | None = None
+    parent_experiment_id: str | None = None
 
     def __post_init__(self) -> None:
         if (
             isinstance(self.schema_version, bool)
             or not isinstance(self.schema_version, int)
-            or self.schema_version != ARTIFACT_METADATA_VERSION
+            or self.schema_version not in _SUPPORTED_ARTIFACT_METADATA_VERSIONS
         ):
             raise ValueError("'schema_version' incompatível.")
 
@@ -197,6 +271,30 @@ class ArtifactMetadata:
             "experiment_id",
             _validate_experiment_id(self.experiment_id),
         )
+
+        object.__setattr__(
+            self,
+            "model_version",
+            _validate_model_version(self.model_version),
+        )
+
+        object.__setattr__(
+            self,
+            "parent_experiment_id",
+            _validate_parent_experiment_id(
+                self.parent_experiment_id,
+                self.experiment_id,
+            ),
+        )
+
+        # O formato legado não possui campos de linhagem.
+        # Não permitimos descartar silenciosamente esses valores.
+        if self.schema_version == 1 and (
+            self.model_version is not None or self.parent_experiment_id is not None
+        ):
+            raise ValueError(
+                "Metadados versão 1 não podem registrar campos de linhagem."
+            )
 
         for field_name in (
             "model_name",
@@ -262,15 +360,20 @@ class ArtifactMetadata:
         except ValueError as exc:
             raise ValueError("'created_at' deve ser uma data ISO válida.") from exc
 
-        if timestamp.tzinfo is None:
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("'created_at' deve possuir fuso horário.")
 
         if isinstance(self.feature_names, (str, bytes, Mapping)):
             raise TypeError("'feature_names' deve ser uma sequência de textos.")
 
-        normalized_features = tuple(
-            _required_text(name, "feature_name") for name in self.feature_names
-        )
+        try:
+            normalized_features = tuple(
+                _required_text(name, "feature_name") for name in self.feature_names
+            )
+        except TypeError as exc:
+            raise TypeError(
+                "'feature_names' deve ser uma sequência de textos."
+            ) from exc
 
         if len(normalized_features) != len(set(normalized_features)):
             raise ValueError("'feature_names' não pode possuir duplicatas.")
@@ -319,9 +422,13 @@ class ArtifactMetadata:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Converte os metadados para um dicionário serializável em JSON."""
+        """Converte os metadados para um dicionário serializável em JSON.
 
-        return {
+        A estrutura versão 1 é preservada sem campos adicionais.
+        A versão 2 inclui explicitamente os campos de linhagem.
+        """
+
+        payload = {
             "schema_version": self.schema_version,
             "experiment_id": self.experiment_id,
             "model_name": self.model_name,
@@ -339,16 +446,40 @@ class ArtifactMetadata:
             "environment": dict(self.environment),
         }
 
+        if self.schema_version >= 2:
+            payload["model_version"] = self.model_version
+            payload["parent_experiment_id"] = self.parent_experiment_id
+
+        return payload
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArtifactMetadata:
-        """Reconstrói o contrato a partir dos metadados JSON."""
+        """Reconstrói o contrato a partir dos metadados JSON.
+
+        Aceita os formatos históricos e atuais:
+        - versão 1: sem campos de linhagem;
+        - versão 2: com model_version e parent_experiment_id.
+
+        A estrutura de cada versão é validada rigorosamente.
+        """
 
         if not isinstance(data, Mapping):
             raise ArtifactIntegrityError(
                 "Os metadados devem possuir uma estrutura JSON de objeto."
             )
 
-        expected_fields = {
+        schema_version = data.get("schema_version")
+
+        if (
+            isinstance(schema_version, bool)
+            or not isinstance(schema_version, int)
+            or schema_version not in _SUPPORTED_ARTIFACT_METADATA_VERSIONS
+        ):
+            raise ArtifactIntegrityError(
+                f"Versão de metadados não suportada: {schema_version!r}."
+            )
+
+        legacy_fields = {
             "schema_version",
             "experiment_id",
             "model_name",
@@ -365,6 +496,14 @@ class ArtifactMetadata:
             "random_seed",
             "environment",
         }
+
+        if schema_version == 1:
+            expected_fields = legacy_fields
+        else:
+            expected_fields = legacy_fields | {
+                "model_version",
+                "parent_experiment_id",
+            }
 
         missing = expected_fields.difference(data)
         unexpected = set(data).difference(expected_fields)
@@ -576,6 +715,29 @@ class ArtifactStore:
                     "são arquivos regulares."
                 )
 
+    def _validate_parent_artifact(
+        self,
+        parent_experiment_id: str,
+        *,
+        task_type: str,
+    ) -> ArtifactMetadata:
+        """Verifica a existência e a integridade do artefato de origem.
+
+        A referência de linhagem só é aceita quando o artefato pai
+        está disponível no mesmo repositório, possui metadados válidos
+        e pertence ao mesmo tipo de tarefa.
+        """
+
+        parent_metadata = self.verify(parent_experiment_id)
+
+        if parent_metadata.task_type != task_type:
+            raise ValueError(
+                "'parent_experiment_id' deve apontar para um artefato "
+                "do mesmo tipo de tarefa."
+            )
+
+        return parent_metadata
+
     def save_model(
         self,
         model: Any,
@@ -589,11 +751,20 @@ class ArtifactStore:
         feature_names: Sequence[str] = (),
         hyperparameters: Mapping[str, Any] | None = None,
         random_seed: int | None = 42,
+        model_version: str | None = None,
+        parent_experiment_id: str | None = None,
     ) -> ArtifactMetadata:
         """Persiste um modelo treinado com metadados de rastreabilidade.
 
+        Novos artefatos utilizam metadados versão 2. Os metadados
+        históricos versão 1 continuam sendo aceitos para leitura.
+
         O identificador de experimento precisa ser único.
         Nenhum artefato existente é sobrescrito.
+
+        Quando parent_experiment_id é informado, o artefato de origem
+        precisa existir, passar pela verificação de integridade e
+        pertencer ao mesmo tipo de tarefa.
 
         Args:
             model: Pipeline ou estimador treinado com fit().
@@ -607,6 +778,8 @@ class ArtifactStore:
             feature_names: Features originais utilizadas no treinamento.
             hyperparameters: Parâmetros relevantes do modelo.
             random_seed: Semente utilizada no experimento.
+            model_version: Versão semântica opcional do modelo.
+            parent_experiment_id: Experimento de origem opcional.
 
         Returns:
             ArtifactMetadata com os metadados persistidos.
@@ -615,6 +788,8 @@ class ArtifactStore:
             TypeError: Se os argumentos possuírem tipos incompatíveis.
             ValueError: Se os metadados forem inválidos.
             ArtifactAlreadyExistsError: Se o experimento já existir.
+            ArtifactNotFoundError: Se o artefato pai não existir.
+            ArtifactIntegrityError: Se o artefato pai estiver inválido.
         """
 
         if not callable(getattr(model, "fit", None)):
@@ -624,6 +799,13 @@ class ArtifactStore:
             raise TypeError("'model' deve implementar predict().")
 
         normalized_id = _validate_experiment_id(experiment_id)
+
+        normalized_model_version = _validate_model_version(model_version)
+
+        normalized_parent_id = _validate_parent_experiment_id(
+            parent_experiment_id,
+            normalized_id,
+        )
 
         if isinstance(feature_names, (str, bytes, Mapping)):
             raise TypeError("'feature_names' deve ser uma sequência de textos.")
@@ -646,11 +828,14 @@ class ArtifactStore:
         _required_text(model_name, "model_name")
         _required_text(dataset_name, "dataset_name")
         _required_text(dataset_version, "dataset_version")
-        _validate_sha256(dataset_fingerprint, "dataset_fingerprint")
+        normalized_fingerprint = _validate_sha256(
+            dataset_fingerprint,
+            "dataset_fingerprint",
+        )
         _json_safe(normalized_hyperparameters, "hyperparameters")
 
         try:
-            MLTaskType(task_type)
+            normalized_task = MLTaskType(task_type).value
         except (TypeError, ValueError) as exc:
             raise ValueError(f"'task_type' inválido: {task_type!r}.") from exc
 
@@ -660,6 +845,14 @@ class ArtifactStore:
 
         if len(normalized_features) != len(set(normalized_features)):
             raise ValueError("'feature_names' não pode possuir duplicatas.")
+
+        # Verifica a origem antes de iniciar a publicação do novo modelo.
+        # O pai não pode ser o próprio experimento nem pertencer a outra tarefa.
+        if normalized_parent_id is not None:
+            self._validate_parent_artifact(
+                normalized_parent_id,
+                task_type=normalized_task,
+            )
 
         self._root.mkdir(
             parents=True,
@@ -701,10 +894,10 @@ class ArtifactStore:
                 schema_version=ARTIFACT_METADATA_VERSION,
                 experiment_id=normalized_id,
                 model_name=model_name,
-                task_type=task_type,
+                task_type=normalized_task,
                 dataset_name=dataset_name,
                 dataset_version=dataset_version,
-                dataset_fingerprint=dataset_fingerprint,
+                dataset_fingerprint=normalized_fingerprint,
                 artifact_filename=ARTIFACT_FILENAME,
                 artifact_sha256=artifact_hash,
                 artifact_size_bytes=artifact_size,
@@ -713,6 +906,8 @@ class ArtifactStore:
                 hyperparameters=normalized_hyperparameters,
                 random_seed=normalized_random_seed,
                 environment=_runtime_environment(),
+                model_version=normalized_model_version,
+                parent_experiment_id=normalized_parent_id,
             )
 
             metadata_path = staging_directory / METADATA_FILENAME
