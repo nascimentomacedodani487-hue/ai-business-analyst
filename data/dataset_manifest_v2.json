@@ -1,0 +1,46 @@
+{
+  "manifest_schema_version": 2,
+  "dataset": {
+    "name": "Synthetic Delivery Dataset",
+    "version": "v2",
+    "period": "2025",
+    "generator_version": "synthetic-delivery-v2",
+    "description": "Dataset sintético de pedidos, clientes, restaurantes e entregadores para experimentos de Machine Learning. A versão v2 utiliza um mecanismo probabilístico de cancelamento com fatores observáveis em ORDER_CREATED e componentes operacionais latentes."
+  },
+  "generation": {
+    "module": "ai_analyst.data.generate",
+    "function": "generate_tables_v2",
+    "source_file": "src/ai_analyst/data/generate.py",
+    "generator_version": "synthetic-delivery-v2",
+    "parameters": {
+      "seed": 42,
+      "n_orders": 60000,
+      "target_expected_cancellation_rate": 0.036
+    },
+    "cancellation_mechanism": "calibrated_logistic_with_observable_and_latent_components"
+  },
+  "storage": {
+    "format": "DuckDB",
+    "path": "data/delivery_v2.duckdb"
+  },
+  "row_counts": {
+    "restaurants": 200,
+    "customers": 5000,
+    "couriers": 300,
+    "orders": 60000
+  },
+  "order_status_counts": {
+    "canceled": 2126,
+    "delivered": 57874
+  },
+  "fingerprints": {
+    "algorithm": "sha256-canonical-v2",
+    "global_sha256": "37f33301bba76242251e388a500233722ccf6497e0b86c445a30039d9e29014f",
+    "tables": {
+      "restaurants": "da76ed46b963a077141ab994704c1a4013d5a4b71e546567673361465d9c54a1",
+      "customers": "318650b611e31f58d474f43a7a87346fb52aed379c6ac4005ce069769dd77007",
+      "couriers": "f5295acd7e5ea722697477a2ddf7b7c91aa642d545910a5250c558947402dea6",
+      "orders": "fb183d507498d20d760952ed8b42e861cd06a1beae6800640d965737e87069f9"
+    }
+  }
+}
