@@ -25,6 +25,8 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
 
 class GeminiClient:
     """Gerencia a comunicação com o modelo Gemini."""
@@ -38,7 +40,7 @@ class GeminiClient:
             raise ValueError("GEMINI_API_KEY não encontrada. Verifique o arquivo .env.")
 
         self.client = genai.Client(api_key=api_key)
-        self.model = "gemini-2.5-flash"
+        self.model = DEFAULT_MODEL
 
     def generate_response(
         self,
@@ -96,6 +98,9 @@ class GeminiClient:
         Quando response_schema é informado, ativa a geração
         estruturada em application/json.
 
+        Utiliza os parâmetros compatíveis com Gemini 3.5 Flash-Lite.
+        O modelo utiliza thinking_level minimal por padrão.
+
         Registra duração, utilização de tokens e falhas.
         Converte falhas específicas em exceções padronizadas.
         """
@@ -106,11 +111,7 @@ class GeminiClient:
         try:
             config = {
                 "system_instruction": system_prompt,
-                "temperature": 0.1,
                 "max_output_tokens": max_output_tokens,
-                "thinking_config": types.ThinkingConfig(
-                    thinking_budget=0,
-                ),
             }
 
             if response_schema is not None:

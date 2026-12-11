@@ -1,5 +1,4 @@
-﻿
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -1180,6 +1179,14 @@ export default function Home() {
             <span>◈</span>
             Evaluation Engine
           </Link>
+
+          <Link
+            href="/ml"
+            className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-white/[0.04] hover:text-zinc-200"
+          >
+            <span>◉</span>
+            ML Experiments
+          </Link>
         </div>
 
         <div className="mt-8 px-5">
@@ -2254,6 +2261,7 @@ export default function Home() {
                                         labelKey={query.chart.label_key}
                                         valueKey={query.chart.value_key}
                                         series={query.chart.series}
+                                        config={query.chart}
                                       />
                                     )}
 
@@ -2304,6 +2312,7 @@ export default function Home() {
                                 labelKey={analysis.chart.label_key}
                                 valueKey={analysis.chart.value_key}
                                 series={analysis.chart.series}
+                                config={analysis.chart}
                               />
                             )}
 

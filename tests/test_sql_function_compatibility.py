@@ -23,6 +23,8 @@ DOCUMENTED_NON_CATALOG_FUNCTIONS = frozenset(
         "cast",
         "try_cast",
         "date",
+        "extract",
+        "timestamp_trunc",
         "coalesce",
         "ifnull",
         "nvl",
@@ -37,6 +39,8 @@ DOCUMENTED_NON_CATALOG_FUNCTIONS = frozenset(
 SQLGLOT_FUNCTION_ALIASES = {
     "str_to_time": "strptime",
     "time_to_str": "strftime",
+    "extract": "date_part",
+    "timestamp_trunc": "date_trunc",
 }
 
 
@@ -85,8 +89,34 @@ def connection():
             "SELECT STRPTIME('2025-01-31', '%Y-%m-%d') AS result",
             (datetime(2025, 1, 31),),
         ),
+        (
+            "EXTRACT",
+            """
+            SELECT EXTRACT(
+                HOUR FROM TIMESTAMP '2025-01-31 12:34:56'
+            ) AS result
+            """,
+            (12,),
+        ),
+        (
+            "DATE_TRUNC",
+            """
+            SELECT DATE_TRUNC(
+                'hour',
+                TIMESTAMP '2025-01-31 12:34:56'
+            ) AS result
+            """,
+            (datetime(2025, 1, 31, 12, 0),),
+        ),
     ],
-    ids=["coalesce", "ifnull", "nvl", "strptime"],
+    ids=[
+        "coalesce",
+        "ifnull",
+        "nvl",
+        "strptime",
+        "extract",
+        "date-trunc",
+    ],
 )
 def test_allowed_functions_execute_in_duckdb(
     connection,

@@ -29,7 +29,7 @@ from ai_analyst.llm.pricing import (
 )
 
 DEFAULT_PROVIDER = "gemini"
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 DEFAULT_TRACE_CAPACITY = 1_000
 DEFAULT_LATENCY_SAMPLE_CAPACITY = 1_000

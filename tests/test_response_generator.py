@@ -6,6 +6,7 @@ from ai_analyst.agent.response_generator import (
     MAX_SYNTHESIS_COLUMNS,
     MAX_SYNTHESIS_PAYLOAD_CHARS,
     MAX_SYNTHESIS_ROWS,
+    STRUCTURED_RESPONSE_MAX_TOKENS,
     ResponseGenerator,
 )
 from ai_analyst.llm.base import LLMResponseError
@@ -478,7 +479,11 @@ def test_generate_with_evidence_returns_validated_claims():
     ]
 
     assert provider.calls == 1
-    assert provider.last_max_output_tokens == 1200
+
+    # O limite maior é intencional e precisa permanecer protegido
+    # por este teste de regressão.
+    assert STRUCTURED_RESPONSE_MAX_TOKENS == 4096
+    assert provider.last_max_output_tokens == STRUCTURED_RESPONSE_MAX_TOKENS
 
     assert "claims" in provider.last_prompt
     assert "query_id" in provider.last_prompt
