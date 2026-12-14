@@ -62,17 +62,19 @@ jobs:
           python -m pip check
 
       # ----------------------------------------------------
-      # GENERATE SYNTHETIC DATABASE
+      # GENERATE SYNTHETIC DATABASES V1 AND V2
       # ----------------------------------------------------
 
-      - name: Generate synthetic delivery database
+      - name: Generate synthetic delivery databases
         run: |
           python - <<'PY'
           from pathlib import Path
 
           import duckdb
 
+          from ai_analyst.data.db import build_database_v2
           from ai_analyst.data.generate import generate_tables
+          from ai_analyst.ml.datasets import load_delivery_dataset
 
 
           DATABASE_PATH = Path("data/delivery.duckdb")
@@ -89,7 +91,10 @@ jobs:
               exist_ok=True,
           )
 
-          # Generate deterministic synthetic data.
+          # ------------------------------------------------
+          # Generate deterministic synthetic dataset v1.
+          # ------------------------------------------------
+
           tables = generate_tables(
               seed=42,
               n_orders=60_000,
@@ -101,7 +106,6 @@ jobs:
                   f"{sorted(tables)}"
               )
 
-          # Persist generated DataFrames into DuckDB.
           with duckdb.connect(
               str(DATABASE_PATH)
           ) as connection:
@@ -118,13 +122,11 @@ jobs:
                           f"actual={generated_count}"
                       )
 
-                  # Register the generated DataFrame.
                   connection.register(
                       "_generated_dataframe",
                       dataframe,
                   )
 
-                  # Create the persistent DuckDB table.
                   connection.execute(
                       f'''
                       CREATE OR REPLACE TABLE "{table_name}"
@@ -136,17 +138,9 @@ jobs:
                       "_generated_dataframe"
                   )
 
-                  # Validate the persisted table.
-                  count_rows = connection.execute(
+                  actual_count = connection.execute(
                       f'SELECT COUNT(*) FROM "{table_name}"'
-                  ).fetchall()
-
-                  if len(count_rows) != 1:
-                      raise RuntimeError(
-                          f"Unexpected count result for {table_name}."
-                      )
-
-                  actual_count = count_rows[0][0]
+                  ).fetchone()[0]
 
                   if actual_count != expected_count:
                       raise RuntimeError(
@@ -156,18 +150,42 @@ jobs:
                       )
 
                   print(
-                      f"[OK] {table_name}: "
+                      f"[OK] v1 {table_name}: "
                       f"{actual_count:,} records"
                   )
 
           print(
-              f"\nDatabase successfully generated: "
+              f"\n[OK] Dataset v1 generated: "
               f"{DATABASE_PATH}"
           )
 
+          # ------------------------------------------------
+          # Generate independent synthetic dataset v2.
+          # The builder preserves the v1 database and
+          # publishes the v2 database atomically.
+          # ------------------------------------------------
+
+          database_v2_path = build_database_v2(
+              seed=42,
+              n_orders=60_000,
+          )
+
           print(
-              f"Database size: "
-              f"{DATABASE_PATH.stat().st_size:,} bytes"
+              f"[OK] Dataset v2 generated: "
+              f"{database_v2_path}"
+          )
+
+          # ------------------------------------------------
+          # Validate v2 database against its manifest,
+          # row counts, schema, and SHA-256 fingerprints.
+          # ------------------------------------------------
+
+          load_delivery_dataset(
+              version="v2",
+          )
+
+          print(
+              "[OK] Dataset v2 manifest and fingerprints validated."
           )
           PY
 
