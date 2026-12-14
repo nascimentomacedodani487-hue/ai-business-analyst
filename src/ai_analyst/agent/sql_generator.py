@@ -10,7 +10,10 @@ from ai_analyst.agent.context import (
     build_system_prompt,
 )
 from ai_analyst.llm.base import LLMProvider
-from ai_analyst.security.guardrails import validate_query
+from ai_analyst.security.guardrails import (
+    SQLGuardrailError,
+    validate_query,
+)
 
 BEHAVIOR_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -72,6 +75,8 @@ BEHAVIOR_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 BEHAVIOR_MAX_OUTPUT_TOKENS = 1024
+
+MAX_GUARDRAIL_CORRECTIONS = 2
 
 SUPPORTED_BEHAVIORS = {
     "answer",
@@ -155,6 +160,10 @@ REGRAS:
 
         A decisão e a geração SQL acontecem na mesma chamada
         ao provedor de IA.
+
+        Quando os Guardrails rejeitam o SQL gerado, solicita
+        correções limitadas ao provedor e valida novamente
+        cada consulta antes de aceitá-la.
 
         Comportamentos disponíveis:
 
@@ -290,7 +299,58 @@ Não inclua Markdown, comentários ou texto adicional.
 
         payload = self._parse_behavior_response(response)
 
-        return self._validate_behavior_payload(payload)
+        try:
+            return self._validate_behavior_payload(payload)
+
+        except SQLGuardrailError as initial_error:
+            decision = payload.get("decision")
+            failed_sql = payload.get("sql")
+
+            # A recuperação só pode ocorrer quando a resposta
+            # original representa uma decisão answer com SQL.
+            if (
+                not isinstance(decision, dict)
+                or decision.get("type") != "answer"
+                or not isinstance(failed_sql, str)
+                or not failed_sql.strip()
+            ):
+                raise
+
+            last_error = initial_error
+
+            for correction_attempt in range(
+                1,
+                MAX_GUARDRAIL_CORRECTIONS + 1,
+            ):
+                corrected_sql = self._generate_sql_correction(
+                    question=question,
+                    failed_sql=failed_sql,
+                    error_message=str(last_error),
+                    correction_attempt=correction_attempt,
+                )
+
+                corrected_payload = {
+                    **payload,
+                    "sql": corrected_sql,
+                }
+
+                try:
+                    # O SQL corrigido passa novamente pela validação
+                    # integral do contrato e pelos Guardrails.
+                    validated_result = self._validate_behavior_payload(
+                        corrected_payload
+                    )
+
+                    return validated_result
+
+                except SQLGuardrailError as correction_error:
+                    # A próxima tentativa corrige a última versão
+                    # rejeitada, e não necessariamente a primeira.
+                    failed_sql = corrected_sql
+                    last_error = correction_error
+
+            # Não existe fallback que aceite SQL não validado.
+            raise last_error
 
     @staticmethod
     def _parse_behavior_response(response: Any) -> dict:
@@ -536,6 +596,96 @@ Não inclua Markdown, comentários ou texto adicional.
             },
         }
 
+    def _generate_sql_correction(
+        self,
+        question: str,
+        failed_sql: str,
+        error_message: str,
+        *,
+        correction_attempt: int | None = None,
+    ) -> str:
+        """
+        Solicita uma nova versão do SQL sem validar ou executar a consulta.
+
+        A validação permanece sob responsabilidade do chamador,
+        que precisa aplicar os Guardrails antes de aceitar o resultado.
+        """
+
+        if not question or not question.strip():
+            raise ValueError("A pergunta original não pode estar vazia.")
+
+        if not failed_sql or not failed_sql.strip():
+            raise ValueError("A consulta SQL com falha não pode estar vazia.")
+
+        if not error_message or not error_message.strip():
+            raise ValueError("A mensagem de erro não pode estar vazia.")
+
+        attempt_context = ""
+
+        if correction_attempt is not None:
+            attempt_context = f"\nTENTATIVA DE CORREÇÃO: {correction_attempt}\n"
+
+        prompt = f"""
+A consulta SQL gerada anteriormente foi rejeitada pelo mecanismo
+de validação de segurança ou apresentou erro de execução.
+
+Produza uma nova consulta corrigida, preservando a intenção
+da pergunta original.
+
+PERGUNTA ORIGINAL:
+<original_question>
+{question}
+</original_question>
+
+SQL REJEITADO:
+<failed_sql>
+{failed_sql}
+</failed_sql>
+
+MENSAGEM DO ERRO:
+<validation_error>
+{error_message}
+</validation_error>
+{attempt_context}
+
+INSTRUÇÕES OBRIGATÓRIAS:
+
+- Identifique a causa específica da rejeição.
+- Não repita a função, construção ou expressão que foi rejeitada.
+- Não tente contornar os mecanismos de segurança.
+- Utilize somente funções explicitamente permitidas e documentadas.
+- Prefira operações relacionais SQL como SELECT, WHERE, JOIN,
+  GROUP BY, ORDER BY e CASE quando forem adequadas.
+- Não utilize EXPLODE, UNNEST, GENERATE_SERIES ou funções
+  equivalentes para fabricar linhas ou células.
+- Quando a pergunta solicitar um heatmap, retorne as combinações
+  existentes na tabela por meio de agregações SQL válidas.
+  A camada de visualização é responsável por construir a matriz.
+- Preserve os filtros, períodos e métricas solicitados.
+- Utilize exclusivamente tabelas e colunas documentadas
+  no contexto do banco de dados.
+- Utilize sintaxe compatível com DuckDB.
+- Gere somente uma consulta SELECT.
+- Não gere múltiplas consultas.
+- Não utilize blocos Markdown.
+- Não retorne explicações, comentários ou texto adicional.
+
+Retorne somente o SQL corrigido.
+"""
+
+        response = self.provider.generate_response(
+            user_prompt=prompt,
+            system_prompt=self.system_prompt,
+            max_output_tokens=512,
+        )
+
+        if not isinstance(response, str) or not response.strip():
+            raise ValueError(
+                "O provedor não retornou uma consulta SQL corrigida válida."
+            )
+
+        return response.strip()
+
     def correct_sql(
         self,
         question: str,
@@ -549,49 +699,11 @@ Não inclua Markdown, comentários ou texto adicional.
         A consulta corrigida passa novamente pelos Guardrails.
         """
 
-        if not question or not question.strip():
-            raise ValueError("A pergunta original não pode estar vazia.")
-
-        if not failed_sql or not failed_sql.strip():
-            raise ValueError("A consulta SQL com falha não pode estar vazia.")
-
-        if not error_message or not error_message.strip():
-            raise ValueError("A mensagem de erro não pode estar vazia.")
-
-        prompt = f"""
-A consulta SQL gerada anteriormente apresentou um erro de sintaxe ou de execução
-no DuckDB. Analise o problema e produza uma consulta corrigida.
-
-PERGUNTA ORIGINAL:
-{question}
-
-SQL QUE FALHOU:
-{failed_sql}
-
-MENSAGEM DO ERRO:
-{error_message}
-
-INSTRUÇÕES:
-- Corrija o problema identificado no SQL.
-- Preserve a intenção da pergunta original.
-- Utilize exclusivamente tabelas e colunas documentadas
-  no contexto do banco de dados.
-- Verifique cuidadosamente aliases, nomes de tabelas,
-  nomes de colunas, JOINs e agregações.
-- Utilize sintaxe compatível com DuckDB.
-- Não invente tabelas, colunas ou informações.
-- Retorne somente uma consulta SQL SELECT.
-- Não utilize blocos Markdown.
-- Não gere explicações, comentários ou texto adicional.
-"""
-
-        response = self.provider.generate_response(
-            user_prompt=prompt,
-            system_prompt=self.system_prompt,
-            max_output_tokens=512,
+        corrected_sql = self._generate_sql_correction(
+            question=question,
+            failed_sql=failed_sql,
+            error_message=error_message,
         )
-
-        corrected_sql = response.strip()
 
         # Toda consulta corrigida precisa passar pelos Guardrails.
         return validate_query(corrected_sql)

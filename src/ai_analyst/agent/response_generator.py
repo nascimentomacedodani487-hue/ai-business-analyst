@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -24,6 +25,7 @@ from ai_analyst.llm.base import LLMProvider, LLMResponseError
 logger = logging.getLogger(__name__)
 
 MAX_SYNTHESIS_ROWS = 30
+MAX_HEATMAP_SYNTHESIS_ROWS = 168
 MAX_SYNTHESIS_COLUMNS = 20
 MAX_CELL_LENGTH = 300
 MAX_SYNTHESIS_PAYLOAD_CHARS = 24000
@@ -37,7 +39,60 @@ MAX_EVIDENCE_PER_CLAIM = 20
 MAX_CLAIM_LENGTH = 2000
 MAX_ANSWER_LENGTH = 10000
 
-STRUCTURED_RESPONSE_MAX_TOKENS = 1200
+STRUCTURED_RESPONSE_MAX_TOKENS = 4096
+
+# Uma segunda tentativa é permitida exclusivamente para contextos
+# completos de heatmap, caso a primeira resposta seja rejeitada
+# pela validação estrutural ou de evidências.
+MAX_STRUCTURED_VALIDATION_RETRIES = 1
+
+HEATMAP_DAY_COLUMN_ALIASES = {
+    "day_of_week",
+}
+
+HEATMAP_HOUR_COLUMN_ALIASES = {
+    "order_hour",
+    "hour_of_day",
+}
+
+HEATMAP_DIMENSION_COLUMNS = HEATMAP_DAY_COLUMN_ALIASES | HEATMAP_HOUR_COLUMN_ALIASES
+
+ADDITIVE_METRIC_TERMS = {
+    "count",
+    "counts",
+    "total",
+    "sum",
+    "soma",
+    "order",
+    "orders",
+    "pedido",
+    "pedidos",
+    "volume",
+    "quantity",
+    "quantidade",
+    "qtd",
+}
+
+NON_ADDITIVE_METRIC_TERMS = {
+    "average",
+    "avg",
+    "mean",
+    "median",
+    "mediana",
+    "media",
+    "rate",
+    "taxa",
+    "percentage",
+    "percent",
+    "percentual",
+    "porcentagem",
+    "ratio",
+    "share",
+    "proportion",
+    "proporcao",
+    "margin",
+    "margem",
+}
 
 
 class ResponseGenerator:
@@ -72,7 +127,7 @@ class ResponseGenerator:
         results: list[dict],
     ) -> str:
         """
-        Interpreta resultados de uma consulta SQL.
+        Interpreta resultados SQL.
 
         Mantém o contrato legado: retorna somente uma string.
         """
@@ -121,6 +176,7 @@ Instruções:
 - Observe os metadados de truncamento dos resultados.
 - Quando os resultados estiverem truncados, restrinja suas
   conclusões aos registros e valores efetivamente apresentados.
+- Não confunda a paginação da interface com truncamento dos dados.
 """
 
         return self.provider.generate_response(
@@ -135,15 +191,7 @@ Instruções:
         queries: list[dict],
     ) -> str:
         """
-        Sintetiza os resultados de múltiplas consultas independentes.
-
-        Cada item deve conter:
-        - objective
-        - question
-        - status
-        - results
-        - total_results
-        - error (opcional)
+        Sintetiza resultados de múltiplas consultas independentes.
 
         Mantém o contrato legado: retorna somente uma string.
         """
@@ -197,6 +245,7 @@ INSTRUÇÕES DE SÍNTESE:
 15. Se os resultados forem insuficientes, informe isso.
 16. Não apresente SQL.
 17. Evite repetições e introduções genéricas.
+18. Não confunda a paginação da interface com truncamento do contexto.
 
 Produza uma resposta integrada, organizada e objetiva,
 destacando os principais achados de cada objetivo.
@@ -221,41 +270,39 @@ destacando os principais achados de cada objetivo.
         """
         Gera uma resposta simples acompanhada de evidências estruturadas.
 
-        Contrato de retorno:
+        O contexto de um heatmap reconhecido pode receber até 168
+        registros, desde que respeite o limite total de caracteres.
 
-        {
-            "answer": "...",
-            "answer_evidence": [
-                {
-                    "claim": "...",
-                    "evidence": [
-                        {
-                            "query_id": 1,
-                            "row_index": 0,
-                            "column": "total",
-                            "value": 100
-                        }
-                    ]
-                }
-            ]
-        }
+        Todas as evidências são validadas contra exatamente o payload
+        serializado e enviado ao provedor.
 
-        As referências são verificadas contra os resultados
-        efetivamente enviados ao provedor.
+        Para heatmaps completos, uma resposta rejeitada pela validação
+        pode receber uma única nova tentativa. A validação original
+        permanece obrigatória nas duas tentativas.
         """
 
         if not results:
             return {
-                "answer": ("Não foram encontrados dados para responder à pergunta."),
+                "answer": "Não foram encontrados dados para responder à pergunta.",
                 "answer_evidence": [],
             }
 
-        payload = self._build_single_payload(
+        row_limit = self._single_payload_row_limit(
             question=question,
             results=results,
         )
 
+        payload = self._build_single_payload(
+            question=question,
+            results=results,
+            max_rows=row_limit,
+        )
+
         serialized_payload = self._serialize_payload(payload)
+
+        # A validação utiliza a representação JSON exata
+        # que foi enviada ao provedor.
+        reference_payload = json.loads(serialized_payload)
 
         prompt = f"""
 PERGUNTA ORIGINAL DO USUÁRIO:
@@ -293,13 +340,37 @@ REGRAS OBRIGATÓRIAS:
 8. O row_index começa em zero e representa a posição da linha
    dentro de results, exatamente como apresentada.
 9. O query_id deve ser exatamente o identificador da consulta.
-10. O valor deve corresponder exatamente ao conteúdo da célula.
-11. Não utilize valores de células indicadas em truncated_cells.
-12. Não cite células, colunas ou registros ausentes.
-13. Quando os resultados estiverem truncados, não generalize
-    conclusões para a base inteira.
-14. Se os dados forem insuficientes, explique a limitação.
-15. Não apresente o SQL na resposta.
+10. Preserve o tipo do query_id: número continua número e texto continua texto.
+11. A coluna deve corresponder exatamente ao nome apresentado.
+12. O valor deve corresponder exatamente ao conteúdo da célula.
+13. Não utilize valores de células indicadas em truncated_cells.
+14. Não cite células, colunas ou registros ausentes.
+15. Quando results_truncated for true, não generalize conclusões
+    para os registros que não foram enviados no contexto.
+16. O campo total_results representa o total retornado pela consulta SQL.
+17. O campo provided_results representa os registros disponibilizados
+    para sua interpretação.
+18. A paginação da interface não significa que os resultados SQL
+    tenham sido truncados.
+19. Se results_truncated for false, considere todas as linhas
+    disponibilizadas no contexto.
+20. Se os dados forem insuficientes, explique a limitação.
+21. Não apresente o SQL na resposta.
+
+REGRAS ADICIONAIS PARA REFERÊNCIAS:
+
+22. Antes de criar uma evidência, localize a linha exata no array results.
+23. O row_index deve representar a posição real dessa linha no array,
+    começando em zero. Não utilize o número do dia ou da hora como índice.
+24. Copie o conteúdo da célula indicada sem arredondar, recalcular,
+    estimar ou substituir o valor.
+25. Não deduza o valor de uma célula a partir de outras linhas.
+26. Para comparar períodos, utilize referências individuais para
+    os registros que sustentam cada comparação.
+27. Não reutilize um valor pertencente a outra linha, mesmo que
+    o dia ou horário seja semelhante.
+28. Se não conseguir identificar uma célula exata, não crie a referência.
+29. Em caso de dúvida, priorize uma afirmação mais restrita e verificável.
 
 FORMATO DE SAÍDA:
 
@@ -340,10 +411,143 @@ Não invente referências ou valores para preencher o formato.
             max_output_tokens=STRUCTURED_RESPONSE_MAX_TOKENS,
         )
 
-        return self._parse_and_validate_structured_response(
-            raw_response,
-            payload,
+        # A nova tentativa só é habilitada quando o payload enviado
+        # efetivamente contém as 168 combinações e não sofreu
+        # truncamento de linhas, colunas ou células.
+        complete_heatmap_context = (
+            row_limit == MAX_HEATMAP_SYNTHESIS_ROWS
+            and len(reference_payload) == 1
+            and reference_payload[0].get("provided_results")
+            == MAX_HEATMAP_SYNTHESIS_ROWS
+            and reference_payload[0].get("results_truncated") is False
         )
+
+        current_response = raw_response
+
+        for attempt in range(MAX_STRUCTURED_VALIDATION_RETRIES + 1):
+            try:
+                return self._parse_and_validate_structured_response(
+                    current_response,
+                    reference_payload,
+                )
+
+            except LLMResponseError as validation_error:
+                # Para análises comuns, mantém o comportamento original:
+                # a resposta inválida é rejeitada imediatamente.
+                if not complete_heatmap_context:
+                    raise
+
+                # A tentativa adicional é limitada e nunca ignora
+                # ou substitui a validação das evidências.
+                if attempt >= MAX_STRUCTURED_VALIDATION_RETRIES:
+                    logger.error(
+                        "Resposta estruturada do heatmap rejeitada após "
+                        "esgotar as tentativas de validação.",
+                        extra={
+                            "event": "heatmap_structured_validation_failed",
+                            "retry_attempts": attempt,
+                            "provided_results": MAX_HEATMAP_SYNTHESIS_ROWS,
+                            "error_type": type(validation_error).__name__,
+                        },
+                    )
+                    raise
+
+                logger.warning(
+                    "Resposta estruturada do heatmap rejeitada. "
+                    "Uma nova geração será solicitada com as mesmas evidências.",
+                    extra={
+                        "event": "heatmap_structured_validation_retry",
+                        "retry_attempt": attempt + 1,
+                        "max_retries": MAX_STRUCTURED_VALIDATION_RETRIES,
+                        "provided_results": MAX_HEATMAP_SYNTHESIS_ROWS,
+                        "error_type": type(validation_error).__name__,
+                    },
+                )
+
+                retry_prompt = self._build_structured_retry_prompt(
+                    original_prompt=prompt,
+                    previous_response=current_response,
+                    validation_error=validation_error,
+                )
+
+                # Erros do próprio provedor não são ocultados.
+                # A camada de resiliência existente continua responsável
+                # por tratar falhas temporárias como HTTP 503.
+                current_response = self.provider.generate_response(
+                    user_prompt=retry_prompt,
+                    system_prompt=self._structured_system_prompt(),
+                    max_output_tokens=STRUCTURED_RESPONSE_MAX_TOKENS,
+                )
+
+        # Proteção defensiva: o fluxo normal retorna ou propaga
+        # uma LLMResponseError antes de chegar a este ponto.
+        raise LLMResponseError(
+            "Não foi possível produzir uma resposta estruturada válida."
+        )
+
+    @staticmethod
+    def _build_structured_retry_prompt(
+        original_prompt: str,
+        previous_response: str,
+        validation_error: LLMResponseError,
+    ) -> str:
+        """
+        Monta uma instrução corretiva para uma resposta rejeitada.
+
+        Os dados originais são reapresentados integralmente.
+        A resposta anterior é incluída apenas como referência
+        para identificar o problema, nunca como fonte de dados.
+        """
+
+        previous_response_context = ResponseGenerator._limit_text(
+            previous_response,
+            MAX_ANSWER_LENGTH * 2,
+        )
+
+        return f"""
+{original_prompt}
+
+CORREÇÃO OBRIGATÓRIA DA RESPOSTA ANTERIOR:
+
+A resposta estruturada anterior foi rejeitada pela validação
+automática do sistema.
+
+Motivo da rejeição:
+{str(validation_error)}
+
+A resposta anterior não foi aceita e NÃO deve ser considerada
+uma fonte confiável de valores ou referências.
+
+Sua tarefa é gerar novamente o objeto JSON completo, utilizando
+exclusivamente o conteúdo de RESULTADOS DISPONÍVEIS apresentado
+neste prompt original.
+
+REGRAS ESPECÍFICAS PARA ESTA NOVA TENTATIVA:
+
+1. Refaça a conferência das evidências desde o início.
+2. Não copie automaticamente as referências da resposta anterior.
+3. Confira individualmente query_id, row_index, column e value.
+4. Localize a linha pelo índice real dentro do array results.
+5. Confirme que a coluna existe exatamente naquela linha.
+6. Copie o valor da célula correspondente sem arredondamento,
+   conversão, estimativa ou cálculo.
+7. Não confunda o índice da linha com o número do dia da semana
+   ou com a hora do dia.
+8. Não utilize valores de linhas vizinhas para preencher referências.
+9. Se uma conclusão não puder ser sustentada por uma célula exata,
+   retire a conclusão ou restrinja seu conteúdo.
+10. Mantenha somente afirmações que possam ser verificadas.
+11. Não altere os valores retornados pela consulta SQL.
+12. Preserve a estrutura JSON obrigatória definida no prompt original.
+
+RESPOSTA ANTERIOR REJEITADA — UTILIZE SOMENTE PARA IDENTIFICAR
+O QUE PRECISA SER REFEITO:
+
+{previous_response_context}
+
+Retorne exclusivamente o objeto JSON completo corrigido.
+Não apresente explicações sobre a tentativa anterior.
+"""
 
     def generate_multi_with_evidence(
         self,
@@ -373,6 +577,8 @@ Não invente referências ou valores para preencher o formato.
 
         serialized_payload = self._serialize_payload(payload)
 
+        reference_payload = json.loads(serialized_payload)
+
         prompt = f"""
 PERGUNTA ORIGINAL DO USUÁRIO:
 {
@@ -400,7 +606,8 @@ REGRAS OBRIGATÓRIAS:
    aparecer individualmente em claims.
 8. Cada afirmação deve possuir pelo menos uma evidência.
 9. Uma evidência deve apontar para uma consulta concluída.
-10. Utilize exatamente o query_id da consulta original.
+10. Utilize exatamente o query_id da consulta original,
+    preservando seu tipo.
 11. O row_index começa em zero e representa a posição da linha
     dentro dos resultados apresentados para aquela consulta.
 12. A coluna e o valor devem corresponder exatamente ao registro.
@@ -413,6 +620,7 @@ REGRAS OBRIGATÓRIAS:
 17. Não invente informações para completar consultas com falha.
 18. Se os dados forem insuficientes, explique a limitação.
 19. Não apresente SQL.
+20. Não confunda a paginação da interface com truncamento do contexto.
 
 FORMATO DE SAÍDA:
 
@@ -458,7 +666,7 @@ Não invente referências ou valores para preencher o formato.
 
         return self._parse_and_validate_structured_response(
             raw_response,
-            payload,
+            reference_payload,
         )
 
     # ==========================================================
@@ -479,10 +687,222 @@ Não invente referências ou valores para preencher o formato.
             raise ValueError("É necessário informar pelo menos uma consulta.")
 
     @classmethod
+    def _single_payload_row_limit(
+        cls,
+        question: str,
+        results: list[dict],
+    ) -> int:
+        """
+        Define o limite de linhas para o contexto de uma consulta simples.
+
+        O limite especial de 168 linhas só é utilizado quando:
+        - A pergunta solicita explicitamente um heatmap.
+        - Os dados possuem day_of_week.
+        - Os dados possuem order_hour ou hour_of_day.
+        - Existe exatamente uma métrica numérica aditiva reconhecida.
+        - Os dias seguem integralmente um dos padrões aceitos:
+          - DuckDB DAYOFWEEK: 0 a 6.
+          - ISO ISODOW: 1 a 7.
+        - As 24 horas estão representadas.
+        - Todas as 168 combinações de dia e hora estão presentes.
+        - Não existem combinações duplicadas.
+
+        O nome da métrica não depende de um alias específico.
+        Exemplos aceitos:
+        - order_count
+        - total_orders
+        - orders_count
+        - count_orders
+        - quantidade_pedidos
+        - volume_pedidos
+
+        Os aliases de horário aceitos são:
+        - order_hour
+        - hour_of_day
+
+        As demais análises continuam respeitando MAX_SYNTHESIS_ROWS.
+        """
+
+        if not isinstance(question, str) or not question.strip():
+            return MAX_SYNTHESIS_ROWS
+
+        normalized_question = question.casefold()
+
+        heatmap_requested = any(
+            indicator in normalized_question
+            for indicator in (
+                "heatmap",
+                "heat map",
+                "mapa de calor",
+                "mapa térmico",
+            )
+        )
+
+        if not heatmap_requested:
+            return MAX_SYNTHESIS_ROWS
+
+        if not isinstance(results, list) or not results:
+            return MAX_SYNTHESIS_ROWS
+
+        if len(results) != MAX_HEATMAP_SYNTHESIS_ROWS:
+            return MAX_SYNTHESIS_ROWS
+
+        if not all(isinstance(row, dict) for row in results):
+            return MAX_SYNTHESIS_ROWS
+
+        first_row_columns = {str(column).casefold(): column for column in results[0]}
+
+        day_column_aliases = HEATMAP_DAY_COLUMN_ALIASES.intersection(first_row_columns)
+        hour_column_aliases = HEATMAP_HOUR_COLUMN_ALIASES.intersection(
+            first_row_columns
+        )
+
+        # Exige exatamente uma dimensão de dia e uma dimensão de horário.
+        if len(day_column_aliases) != 1 or len(hour_column_aliases) != 1:
+            return MAX_SYNTHESIS_ROWS
+
+        day_column_key = next(iter(day_column_aliases))
+        hour_column_key = next(iter(hour_column_aliases))
+
+        day_column = first_row_columns[day_column_key]
+        hour_column = first_row_columns[hour_column_key]
+
+        metric_candidates = []
+
+        for normalized_column, original_column in first_row_columns.items():
+            if normalized_column in HEATMAP_DIMENSION_COLUMNS:
+                continue
+
+            tokens = set(re.findall(r"[a-z0-9]+", normalized_column))
+
+            if tokens.intersection(NON_ADDITIVE_METRIC_TERMS):
+                continue
+
+            if not tokens.intersection(ADDITIVE_METRIC_TERMS):
+                continue
+
+            metric_candidates.append(original_column)
+
+        # Não escolhe arbitrariamente entre diferentes métricas.
+        if len(metric_candidates) != 1:
+            return MAX_SYNTHESIS_ROWS
+
+        metric_column = metric_candidates[0]
+        metric_column_key = str(metric_column).casefold()
+
+        distinct_days = set()
+        distinct_hours = set()
+        distinct_combinations = set()
+
+        for row in results:
+            normalized_row = {
+                str(column).casefold(): value for column, value in row.items()
+            }
+
+            if (
+                day_column_key not in normalized_row
+                or hour_column_key not in normalized_row
+                or metric_column_key not in normalized_row
+            ):
+                return MAX_SYNTHESIS_ROWS
+
+            day_value = normalized_row[day_column_key]
+            hour_value = normalized_row[hour_column_key]
+            metric_value = normalized_row[metric_column_key]
+
+            if (
+                isinstance(day_value, bool)
+                or not isinstance(day_value, (int, float))
+                or not math.isfinite(float(day_value))
+                or not float(day_value).is_integer()
+            ):
+                return MAX_SYNTHESIS_ROWS
+
+            if (
+                isinstance(hour_value, bool)
+                or not isinstance(hour_value, (int, float))
+                or not math.isfinite(float(hour_value))
+                or not float(hour_value).is_integer()
+            ):
+                return MAX_SYNTHESIS_ROWS
+
+            if (
+                isinstance(metric_value, bool)
+                or not isinstance(metric_value, (int, float))
+                or not math.isfinite(float(metric_value))
+                or metric_value < 0
+            ):
+                return MAX_SYNTHESIS_ROWS
+
+            day_number = int(day_value)
+            hour_number = int(hour_value)
+
+            # Permite validar os dois padrões de numeração.
+            if not 0 <= day_number <= 7:
+                return MAX_SYNTHESIS_ROWS
+
+            if not 0 <= hour_number <= 23:
+                return MAX_SYNTHESIS_ROWS
+
+            combination = (day_number, hour_number)
+
+            if combination in distinct_combinations:
+                return MAX_SYNTHESIS_ROWS
+
+            distinct_combinations.add(combination)
+            distinct_days.add(day_number)
+            distinct_hours.add(hour_number)
+
+        duckdb_day_numbers = set(range(7))
+        iso_day_numbers = set(range(1, 8))
+
+        if distinct_days == duckdb_day_numbers:
+            day_numbering = "duckdb_0_6"
+            expected_days = duckdb_day_numbers
+        elif distinct_days == iso_day_numbers:
+            day_numbering = "iso_1_7"
+            expected_days = iso_day_numbers
+        else:
+            return MAX_SYNTHESIS_ROWS
+
+        expected_hours = set(range(24))
+
+        if distinct_hours != expected_hours:
+            return MAX_SYNTHESIS_ROWS
+
+        expected_combinations = {
+            (day_number, hour_number)
+            for day_number in expected_days
+            for hour_number in expected_hours
+        }
+
+        if distinct_combinations != expected_combinations:
+            return MAX_SYNTHESIS_ROWS
+
+        logger.info(
+            "Contexto ampliado para heatmap multidimensional",
+            extra={
+                "event": "heatmap_synthesis_context_enabled",
+                "provided_results": len(results),
+                "metric_column": str(metric_column),
+                "day_column": str(day_column),
+                "hour_column": str(hour_column),
+                "day_numbering": day_numbering,
+                "distinct_days": len(distinct_days),
+                "distinct_hours": len(distinct_hours),
+                "distinct_combinations": len(distinct_combinations),
+            },
+        )
+
+        return MAX_HEATMAP_SYNTHESIS_ROWS
+
+    @classmethod
     def _build_single_payload(
         cls,
         question: str,
         results: list[dict],
+        *,
+        max_rows: int | None = None,
     ) -> list[dict]:
         """Prepara os resultados de uma análise simples."""
 
@@ -492,9 +912,12 @@ Não invente referências ou valores para preencher o formato.
         if not all(isinstance(row, dict) for row in results):
             raise ValueError("Os registros devem ser objetos.")
 
-        limited_rows, truncation = cls._limit_rows_with_metadata(results)
+        limited_rows, truncation = cls._limit_rows_with_metadata(
+            results,
+            max_rows=max_rows,
+        )
 
-        payload = [
+        return [
             {
                 "id": 1,
                 "objective": cls._limit_text(
@@ -512,8 +935,6 @@ Não invente referências ou valores para preencher o formato.
                 **truncation,
             }
         ]
-
-        return payload
 
     @classmethod
     def _build_multi_payload(
@@ -575,9 +996,7 @@ Não invente referências ou valores para preencher o formato.
 
             seen_ids.add(normalized_id)
 
-            limited_rows, truncation = cls._limit_rows_with_metadata(
-                results,
-            )
+            limited_rows, truncation = cls._limit_rows_with_metadata(results)
 
             payload.append(
                 {
@@ -634,13 +1053,27 @@ Não invente referências ou valores para preencher o formato.
     @staticmethod
     def _limit_rows_with_metadata(
         results: list[dict],
+        *,
+        max_rows: int | None = None,
     ) -> tuple[list[dict], dict[str, Any]]:
         """
         Limita linhas, colunas e células.
 
         Registra quais células foram cortadas para impedir que
         sejam utilizadas como evidências estruturadas.
+
+        max_rows permite limites específicos por tipo de análise.
+        Quando omitido, preserva o limite padrão de 30 linhas.
         """
+
+        row_limit = MAX_SYNTHESIS_ROWS if max_rows is None else max_rows
+
+        if (
+            isinstance(row_limit, bool)
+            or not isinstance(row_limit, int)
+            or row_limit < 1
+        ):
+            raise ValueError("O limite de linhas precisa ser um inteiro positivo.")
 
         limited = []
 
@@ -650,7 +1083,7 @@ Não invente referências ou valores para preencher o formato.
         cells_truncated = False
         truncated_cells = []
 
-        for row_index, row in enumerate(results[:MAX_SYNTHESIS_ROWS]):
+        for row_index, row in enumerate(results[:row_limit]):
             limited_row = {}
             columns = list(row.items())
 

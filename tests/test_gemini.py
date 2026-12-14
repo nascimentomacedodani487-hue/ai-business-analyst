@@ -9,7 +9,7 @@ from ai_analyst.llm.base import (
     LLMResponseError,
     LLMTimeoutError,
 )
-from ai_analyst.llm.gemini import GeminiClient
+from ai_analyst.llm.gemini import DEFAULT_MODEL, GeminiClient
 
 
 class FakeHTTPError(Exception):
@@ -43,6 +43,12 @@ def create_gemini(monkeypatch, error=None, response_text=None):
     )
 
     return GeminiClient()
+
+
+def test_gemini_uses_gemini_35_flash_lite():
+    """Verifica o modelo padrão definido para o cliente Gemini."""
+
+    assert DEFAULT_MODEL == "gemini-3.5-flash-lite"
 
 
 def test_gemini_connection(monkeypatch):
@@ -79,10 +85,17 @@ def test_gemini_connection(monkeypatch):
     assert response == "Sou o AI Business Analyst."
 
     assert calls["api_key"] == "fake-api-key"
-    assert calls["model"] == "gemini-2.5-flash"
+    assert calls["model"] == DEFAULT_MODEL
     assert calls["contents"] == ("Explique brevemente qual é sua função.")
-    assert calls["config"].system_instruction == ("Você é um analista de negócios.")
-    assert calls["config"].temperature == 0.1
+
+    config = calls["config"]
+
+    assert config.system_instruction == ("Você é um analista de negócios.")
+    assert config.max_output_tokens == 512
+
+    # Gemini 3.5 Flash-Lite utiliza os parâmetros padrão do modelo.
+    assert config.temperature is None
+    assert config.thinking_config is None
 
 
 def test_gemini_rejects_missing_api_key(monkeypatch):
@@ -262,10 +275,13 @@ def test_gemini_generates_structured_json_response(monkeypatch):
     )
 
     assert response == '{"objectives": []}'
-    assert calls["model"] == "gemini-2.5-flash"
+    assert calls["model"] == DEFAULT_MODEL
 
     config = calls["config"]
 
+    assert config.system_instruction == "Você é um planejador."
     assert config.response_mime_type == "application/json"
     assert config.response_json_schema == schema
     assert config.max_output_tokens == 2048
+    assert config.temperature is None
+    assert config.thinking_config is None

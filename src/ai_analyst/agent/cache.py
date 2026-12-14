@@ -6,6 +6,8 @@ from collections import OrderedDict
 from copy import deepcopy
 from time import monotonic
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 
 class AnalysisCache:
     """Armazena resultados de análises temporariamente."""
@@ -33,9 +35,9 @@ class AnalysisCache:
         normalized_provider = provider.strip().lower()
         normalized_model = model.strip().lower()
 
-        # Compatibilidade com registros antigos do cache Gemini.
+        # Chamadas legadas sem modelo explícito utilizam o modelo padrão atual.
         if normalized_provider == "gemini" and normalized_model == "default":
-            normalized_model = "gemini-2.5-flash"
+            normalized_model = DEFAULT_GEMINI_MODEL
 
         return (
             normalized_question,

@@ -77,6 +77,23 @@ MODEL_PRICING: dict[tuple[str, str], ModelPricing] = {
     # ======================================================
     # GOOGLE GEMINI
     # ======================================================
+    # Modelo atualmente utilizado pelo projeto.
+    # Tarifas do modelo verificadas na documentação oficial do Google em 07/12/2026:
+    # US$ 0,30 por milhão de tokens de entrada e US$ 2,50 de saída.
+    # A documentação também confirma disponibilidade no Free Tier.
+    (
+        "gemini",
+        "gemini-3.5-flash-lite",
+    ): ModelPricing(
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        input_usd_per_million=Decimal("0.30"),
+        output_usd_per_million=Decimal("2.50"),
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        free_tier_available=True,
+        output_includes_thinking_tokens=True,
+    ),
+    # Mantido para preservar a interpretação de relatórios históricos.
     (
         "gemini",
         "gemini-2.5-flash",

@@ -27,6 +27,11 @@ dev = [
     "ruff>=0.11.0",
 ]
 
+ml = [
+    "scikit-learn>=1.9.1",
+    "statsmodels>=0.15.0",
+]
+
 [project.scripts]
 ai-evaluation = "ai_analyst.evaluation.cli:main"
 

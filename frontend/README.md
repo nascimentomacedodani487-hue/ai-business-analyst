@@ -1,4 +1,3 @@
-
 # Frontend — AI Business Analyst
 
 Frontend do **AI Business Analyst**, desenvolvido com Next.js, React e TypeScript.
@@ -7,6 +6,8 @@ A interface conecta o usuário à API FastAPI e disponibiliza dois fluxos princi
 
 - **Business Analyst:** perguntas de negócio em linguagem natural, consultas SQL, resultados, gráficos e interpretações.
 - **AI Evaluation Engine:** histórico de benchmarks, visualização de relatórios e comparação histórica entre avaliações compatíveis.
+
+O subsistema experimental de Machine Learning é independente e ainda não possui interface frontend integrada.
 
 ## Technology stack
 
@@ -22,6 +23,8 @@ A interface conecta o usuário à API FastAPI e disponibiliza dois fluxos princi
 
 ## Project structure
 
+The following tree highlights the main application files and components. It is not an exhaustive listing of every frontend file.
+
 ```text
 frontend/
 ├── app/
@@ -29,6 +32,7 @@ frontend/
 │   └── evaluation/
 │       └── page.tsx
 ├── components/
+│   ├── history-manager.tsx
 │   └── evaluation/
 │       └── benchmark-history.tsx
 ├── lib/
@@ -46,11 +50,13 @@ frontend/
 | `/` | Main Business Analyst interface |
 | `/evaluation` | AI Evaluation Engine and benchmark history |
 
+There is currently no `/ml` route or dedicated Machine Learning interface.
+
 ## Requirements
 
-- Node.js 20.9 or newer
-- npm
-- Backend API running locally
+- Node.js 20.9 or newer.
+- npm.
+- Backend API running locally.
 
 ## Configuration
 
@@ -64,7 +70,7 @@ Create a `.env.local` file in this directory:
 
 The backend must allow requests from `http://localhost:3000` through its CORS configuration.
 
-**Security:** Do not place Gemini, OpenAI or Anthropic API keys in frontend environment variables prefixed with `NEXT_PUBLIC_`. Provider credentials belong exclusively in the backend environment.
+**Security:** Do not place Gemini, OpenAI or Anthropic API keys in frontend environment variables prefixed with `NEXT_PUBLIC_`. Variables with this prefix can be exposed to the browser. Provider credentials belong exclusively in the backend environment.
 
 ## Run locally
 
@@ -82,13 +88,15 @@ npm install
 npm run dev
 ```
 
-Open:
+Open the main application:
 
 **http://localhost:3000**
 
 The Evaluation Engine is available at:
 
 **http://localhost:3000/evaluation**
+
+The frontend requires the backend to be running and correctly configured to perform API-dependent operations.
 
 ## Quality checks
 
@@ -107,10 +115,27 @@ npm run build
 
 The project has been locally validated with ESLint, TypeScript and a successful Next.js production build.
 
+These checks validate frontend code quality and compilation. They do not replace end-to-end validation of the complete application workflows.
+
+## Integration boundaries
+
+The frontend currently provides interfaces for:
+
+- Business analysis and its results.
+- Analysis history and organization.
+- LLM benchmark history.
+- Benchmark report details.
+- Historical comparison of compatible benchmark runs.
+
+The experimental Machine Learning subsystem is not integrated into the frontend. Its models, experiment history and artifacts are managed independently, without a dedicated user interface or `/ml` API workflow.
+
+Do not present planned Machine Learning capabilities as available frontend features.
+
 ## Related documentation
 
 - [Main project README](../README.md) — architecture, backend, AI orchestration, Evaluation Engine, security, installation and testing.
 - [Product demonstration assets](../docs/assets/README.md) — instructions for recording application screenshots and demonstration GIFs.
+- [Machine Learning specification](../docs/ml/ML_EXPERIMENT_SPEC.md) — experimental ML architecture, data contracts, validation and current limitations.
 
 ---
 

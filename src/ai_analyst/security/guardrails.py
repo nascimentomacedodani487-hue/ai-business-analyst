@@ -114,11 +114,13 @@ ALLOWED_FUNCTIONS = frozenset(
         "starts_with",
         "ends_with",
         # Data e hora.
+        "extract",
         "strftime",
         "time_to_str",
         "strptime",
         "str_to_time",
         "date_trunc",
+        "timestamp_trunc",
         "date_part",
         "date_diff",
         "datediff",

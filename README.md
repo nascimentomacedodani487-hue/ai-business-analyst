@@ -1,4 +1,3 @@
-
 <!-- Main project documentation. Visual assets are recorded manually; see docs/assets/README.md. -->
 <a id="top"></a>
 
@@ -6,7 +5,7 @@
 
 <img src="https://capsule-render.vercel.app/api?type=waving&color=0:0b1020,50:3b0764,100:0e7490&height=190&section=header&text=AI%20Business%20Analyst&fontSize=46&fontColor=ffffff&fontAlignY=40&desc=Business%20Intelligence%20%7C%20LLM%20Evaluation%20%7C%20Secure%20SQL&descAlignY=62&descSize=16" width="100%" alt="AI Business Analyst"/>
 
-<img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=500&size=20&duration=2800&pause=900&color=00E5FF&center=true&vCenter=true&width=680&height=34&lines=AI-Powered+Business+Intelligence;Multi-LLM+Orchestration;Natural+Language+to+Secure+SQL;LLM+Benchmark+Evaluation;From+Questions+to+Actionable+Insights" alt="AI Business Analyst capabilities"/>
+<img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=500&size=20&duration=2800&pause=900&color=00E5FF&center=true&vCenter=true&width=680&height=34&lines=AI-Powered+Business+Intelligence;Multi-LLM+Orchestration;Natural+Language+to+Secure+SQL;LLM+Benchmark+Evaluation;Experimental+Machine+Learning" alt="AI Business Analyst capabilities"/>
 
 <br/>
 
@@ -39,9 +38,11 @@ It transforms natural-language business questions into validated SQL queries, ex
 
 The platform also includes an AI Evaluation Engine for browsing benchmark history, inspecting evaluation reports and comparing compatible benchmark runs.
 
+An independent experimental Machine Learning subsystem provides reusable components for dataset validation, temporal evaluation, model development, experiment history and artifact management. It is not yet integrated into the application API or frontend.
+
 > **Status:** Active development (v0.1.0). The application runs locally; there is no hosted deployment or production claim. The business dataset is synthetic.
 
-**Contents:** [Product experience](#product-experience) · [Core capabilities](#core-capabilities) · [AI Evaluation Engine](#ai-evaluation-engine) · [Architecture](#architecture) · [Security](#security-and-reliability) · [Dataset](#dataset) · [Technology stack](#technology-stack) · [Installation](#installation) · [Testing](#testing-and-quality) · [Automation](#automation) · [Roadmap](#roadmap)
+**Contents:** [Product experience](#product-experience) · [Core capabilities](#core-capabilities) · [AI Evaluation Engine](#ai-evaluation-engine) · [Experimental ML subsystem](#experimental-ml-subsystem) · [Architecture](#architecture) · [Security](#security-and-reliability) · [Dataset](#dataset) · [Technology stack](#technology-stack) · [Installation](#installation) · [Testing](#testing-and-quality) · [Automation](#automation) · [Roadmap](#roadmap)
 
 ## Product experience
 
@@ -55,12 +56,14 @@ The platform also includes an AI Evaluation Engine for browsing benchmark histor
 
 > **Demo GIF: pending recording.** Visual assets must be captured from the real running application. See [`docs/assets/README.md`](docs/assets/README.md) for recording instructions. No simulated screenshots are presented as product evidence.
 
-The product has two main workflows:
+The product has two main application workflows:
 
 | Workflow | What it does | Main implementation |
 |---|---|---|
 | Business analysis | Turns a natural-language question into a validated SQL query, executes it and presents insights | `src/ai_analyst/agent/`, `src/ai_analyst/api/` |
 | LLM evaluation | Exposes benchmark history, report details and historical comparisons | `src/ai_analyst/evaluation/`, `src/ai_analyst/api/evaluation.py` |
+
+The experimental ML subsystem is maintained separately and is not currently an application workflow.
 
 ### Business analysis pipeline
 
@@ -149,6 +152,100 @@ Main implementation:
 | `frontend/components/evaluation/benchmark-history.tsx` | Benchmark history, details and comparison interface |
 | `frontend/lib/evaluation.ts` | Frontend API integration |
 
+**Important distinction:** the AI Evaluation Engine evaluates LLM benchmark runs. It is separate from the experimental Machine Learning subsystem described below.
+
+## Experimental Machine Learning subsystem
+
+The repository includes a modular Machine Learning subsystem under:
+
+`src/ai_analyst/ml/`
+
+Its purpose is to support controlled and reproducible experiments using the synthetic delivery dataset, with particular attention to temporal availability, data leakage, validation and artifact integrity.
+
+**Current status:**
+
+- The 12 functional modules have been implemented and individually audited.
+- The integrated ML test suite passed 855 tests on November 23, 2026.
+- Ruff validation passed, and 25 files were already formatted during the integrated validation.
+- The subsystem is not connected to the FastAPI application.
+- There is no `/ml` endpoint or ML frontend workflow.
+- A consolidated experiment orchestration and CLI workflow remains to be completed.
+
+### Implemented modules
+
+| Module | Responsibility |
+|---|---|
+| `schemas.py` | Experiment configurations, feature definitions, task types, statuses and result contracts |
+| `features.py` | Feature catalog and temporal availability definitions |
+| `datasets.py` | Dataset access, validation and fingerprinting |
+| `splitting.py` | Temporal dataset splitting and validation |
+| `preprocessing.py` | Data transformations and model preprocessing |
+| `metrics.py` | Machine Learning evaluation metrics |
+| `baselines.py` | Reference models and baseline evaluation |
+| `regression.py` | Regression models and experiments |
+| `forecasting.py` | Demand forecasting models |
+| `classification.py` | Classification models |
+| `artifacts.py` | Model artifact persistence, metadata and integrity validation |
+| `history.py` | Persistent experiment history using SQLite |
+
+The package's `__init__.py` is intentionally empty. Modules are imported directly without automatically loading every component or optional dependency.
+
+### Experimental problem types
+
+The initial problem definitions are:
+
+- **Demand forecasting:** predict daily order counts by city.
+- **Delivery duration regression:** estimate delivery duration for delivered orders.
+- **Cancellation classification:** estimate the probability that an order will be cancelled.
+
+These are experimental use cases built around a synthetic dataset. They are not currently available as product features.
+
+### Temporal validity and leakage prevention
+
+Feature availability is a central design constraint.
+
+A field being present in the analytical database does not prove it would have been available at prediction time.
+
+The subsystem uses explicit feature definitions, prediction moments and availability modes to distinguish:
+
+- Information available when an order is created.
+- Information that may become available after courier assignment or restaurant preparation.
+- Information only available after delivery completion.
+
+Retrospective features, such as the realized daily weather condition in the current dataset, must not be presented as operational inputs when they would not have been known at inference time.
+
+### Experiment history and artifacts
+
+The experiment history is stored separately from the analytical database:
+
+`data/ml/history.sqlite3`
+
+The history records configurations, features, dataset fingerprints, seeds, hyperparameters, model identifiers, metrics, execution status and timestamps.
+
+The artifact module provides model persistence, JSON metadata and SHA-256 integrity checks. Model deserialization requires explicit trust.
+
+These components provide a foundation for experiment reproducibility. A complete experiment execution workflow, environment manifest and operational model registry remain future work.
+
+### Optional installation
+
+Machine Learning dependencies are declared in the optional `ml` dependency group.
+
+For a development installation that also includes ML dependencies:
+
+```powershell
+pip install -e ".[dev,ml]"
+```
+
+This optional installation does not connect ML to the API or frontend.
+
+### ML documentation
+
+The technical specification is maintained at:
+
+[`docs/ml/ML_EXPERIMENT_SPEC.md`](docs/ml/ML_EXPERIMENT_SPEC.md)
+
+It describes the dataset assumptions, experimental problems, temporal feature contracts, architecture, persistence and remaining limitations.
+
 ## API surface
 
 The FastAPI application exposes the following areas:
@@ -164,6 +261,8 @@ The FastAPI application exposes the following areas:
 | Evaluation Engine | Benchmark history, report details and historical comparison |
 
 Interactive API documentation is available locally at `http://127.0.0.1:8000/docs`.
+
+**There are currently no Machine Learning API routes.** The ML subsystem is independent of the application API.
 
 ## Architecture
 
@@ -197,7 +296,14 @@ flowchart TD
 
     AG -.- CACHE["In-memory result cache"]
     API -.- AH["SQLite analysis history"]
+
+    DB -.-> MLDS["ML dataset access"]
+    MLDS --> ML["Independent experimental ML subsystem"]
+    ML --> MLH["SQLite experiment history"]
+    ML --> MLA["Model artifacts and metadata"]
 ```
+
+The ML branch is shown separately to indicate its use of the existing analytical dataset. It does not currently participate in the FastAPI request flow or the frontend.
 
 ### Architectural decisions
 
@@ -205,9 +311,10 @@ flowchart TD
 - **Provider abstraction:** LLM providers share a common interface, allowing the application to select a provider without coupling the agent to a single SDK.
 - **SQL validation before execution:** generated SQL is parsed and checked as an AST before reaching the database.
 - **Read-only analytical access:** DuckDB runs in read-only mode with external access disabled and configuration locked.
-- **Separate persistence concerns:** analytical data is held in DuckDB, while analysis history and projects use SQLite.
+- **Separate persistence concerns:** analytical data is held in DuckDB, while analysis history and projects use SQLite. ML experiment history uses a separate SQLite database.
 - **Evaluation compatibility:** historical comparisons check dataset, provider and model compatibility before calculating differences.
 - **Observability:** request IDs, execution timings, LLM metrics and controlled error handling make application behavior easier to inspect.
+- **ML isolation:** Machine Learning modules remain independent of the main API and application workflows until their integration is explicitly implemented.
 
 ## Security and reliability
 
@@ -225,7 +332,7 @@ These controls are designed to restrict LLM-generated queries to the intended an
 | Provider resilience | Retry with backoff and controlled provider error handling |
 | SQL correction | Recoverable SQL errors can trigger up to two correction attempts |
 
-The repository includes automated tests for SQL guardrails, query execution, LLM retry logic, caching, analysis history, evaluation and API behavior.
+The repository includes automated tests for SQL guardrails, query execution, LLM retry logic, caching, analysis history, evaluation, API behavior and the isolated ML modules.
 
 ## Dataset
 
@@ -256,7 +363,8 @@ Of the 60,000 orders:
 | Frontend | Next.js 16.4.6, React 19, TypeScript, Tailwind CSS |
 | Data | DuckDB, SQLite, Pandas, NumPy |
 | AI | Gemini (`google-genai`), OpenAI, Anthropic |
-| Evaluation | Benchmark runner, evaluation reports and historical comparison |
+| LLM evaluation | Benchmark runner, evaluation reports and historical comparison |
+| Machine Learning | Scikit-learn and Statsmodels as optional dependencies |
 | Security | SQLGlot |
 | Visualization | Recharts |
 | Backend quality | Pytest, Ruff |
@@ -325,11 +433,25 @@ npm run dev
 
 Open `http://localhost:3000` in your browser. Use `localhost` because the API CORS configuration allows `http://localhost:3000`.
 
+### 6. Install optional ML dependencies
+
+The main application does not require the optional ML dependencies.
+
+To install the development and ML dependency groups together in a fresh environment:
+
+```powershell
+pip install -e ".[dev,ml]"
+```
+
+The ML subsystem remains independent of the API and frontend after installation.
+
 ## Testing and quality
 
-The following results were verified locally on **November 17, 2026**. They are point-in-time results, not a guarantee that every environment will produce identical execution times.
+Test counts and execution results are recorded with their verification dates and scopes. Results from different dates or test subsets must not be added together and presented as a single current total.
 
-### Backend
+### General backend validation
+
+The following full backend results were verified locally on **November 17, 2026**:
 
 ```powershell
 python -m pytest -q
@@ -337,11 +459,35 @@ ruff check src tests
 ruff format --check src tests
 ```
 
-Verified results:
+Previously verified results:
 
-- **1,214 tests passed**.
+- **1,214 tests passed.**
 - Ruff checks passed.
 - 77 Python files already formatted.
+
+This is a historical full-suite result from November 17, 2026, not a new full-suite execution on November 23.
+
+### Machine Learning validation
+
+The 12 ML module test suites were executed together on **November 23, 2026**.
+
+Verified results:
+
+- **855 ML tests passed** in 26.61 seconds.
+- Ruff checks passed.
+- 25 files already formatted during the ML-focused validation.
+
+The ML validation covered:
+
+- Schemas and feature contracts.
+- Dataset access and integrity.
+- Temporal splitting and preprocessing.
+- Metrics and baselines.
+- Regression, classification and forecasting.
+- Artifact persistence and validation.
+- Experiment history and SQLite persistence.
+
+These 855 tests are specific to the ML subsystem. They are not an additional full-backend test count.
 
 ### Frontend
 
@@ -353,7 +499,7 @@ npx tsc --noEmit
 npm run build
 ```
 
-Verified results:
+Previously verified results:
 
 - ESLint completed without errors or warnings.
 - TypeScript completed without errors.
@@ -392,7 +538,7 @@ The top-languages card reflects the entire GitHub account, not only this project
 
 ## Roadmap
 
-### Implemented
+### Implemented application capabilities
 
 - [x] Natural-language business analysis with LLM-generated SQL.
 - [x] SQL AST guardrails and read-only analytical execution.
@@ -401,7 +547,22 @@ The top-languages card reflects the entire GitHub account, not only this project
 - [x] AI Evaluation Engine with benchmark history and report details.
 - [x] Historical comparison of compatible benchmark reports.
 
-### Next improvements
+### Experimental ML subsystem
+
+- [x] ML contracts and feature availability definitions.
+- [x] Dataset access and validation.
+- [x] Temporal splitting and preprocessing.
+- [x] Baselines, regression, forecasting and classification modules.
+- [x] ML metrics, experiment history and artifact persistence.
+- [x] Individual and integrated ML module validation.
+- [ ] Consolidate experiment orchestration and CLI execution.
+- [ ] Complete reproducibility metadata, including temporal windows and dependency versions.
+- [ ] Reproduce historical benchmarks through the consolidated experiment workflow.
+- [ ] Define and validate operational prediction moments and feature availability.
+- [ ] Integrate selected ML capabilities with the backend API.
+- [ ] Develop the ML frontend experience and integration tests.
+
+### Other improvements
 
 - [ ] Expand benchmark datasets and evaluation case coverage.
 - [ ] Cross-provider benchmark comparison with explicit compatibility criteria.
@@ -423,9 +584,11 @@ Ele transforma perguntas de negócio em linguagem natural em consultas SQL valid
 
 A plataforma também possui um AI Evaluation Engine para consultar o histórico de benchmarks, inspecionar relatórios de avaliação e comparar execuções compatíveis.
 
+Um subsistema independente e experimental de Machine Learning oferece componentes reutilizáveis para validação de dados, avaliação temporal, desenvolvimento de modelos, histórico de experimentos e gerenciamento de artefatos. Ele ainda não está integrado à API ou ao frontend da aplicação.
+
 > **Status:** Em desenvolvimento ativo (v0.1.0). A aplicação roda localmente; ainda não há deploy hospedado nem alegação de uso em produção. O conjunto de dados de negócio é sintético.
 
-**Conteúdo:** [Experiência do produto](#experiência-do-produto) · [Capacidades](#capacidades) · [AI Evaluation Engine](#ai-evaluation-engine-1) · [Arquitetura](#arquitetura) · [Segurança](#segurança-e-confiabilidade) · [Dados](#conjunto-de-dados) · [Tecnologias](#tecnologias) · [Instalação](#instalação) · [Testes](#testes-e-qualidade) · [Automação](#automação) · [Próximos passos](#próximos-passos)
+**Conteúdo:** [Experiência do produto](#experiência-do-produto) · [Capacidades](#capacidades) · [AI Evaluation Engine](#ai-evaluation-engine-1) · [Subsistema experimental de ML](#subsistema-experimental-de-machine-learning) · [Arquitetura](#arquitetura) · [Segurança](#segurança-e-confiabilidade) · [Dados](#conjunto-de-dados) · [Tecnologias](#tecnologias) · [Instalação](#instalação) · [Testes](#testes-e-qualidade) · [Automação](#automação) · [Roadmap](#próximos-passos)
 
 ## Experiência do produto
 
@@ -439,12 +602,14 @@ A plataforma também possui um AI Evaluation Engine para consultar o histórico 
 
 > **GIF de demonstração: gravação pendente.** Os materiais visuais devem ser capturados a partir da aplicação real em execução. Consulte [`docs/assets/README.md`](docs/assets/README.md) para as instruções. Não são utilizadas capturas simuladas como evidência do produto.
 
-O produto possui dois fluxos principais:
+O produto possui dois fluxos principais na aplicação:
 
 | Fluxo | O que faz | Implementação principal |
 |---|---|---|
 | Análise de negócio | Transforma uma pergunta em linguagem natural em SQL validado, executa a consulta e apresenta insights | `src/ai_analyst/agent/`, `src/ai_analyst/api/` |
 | Avaliação de LLMs | Disponibiliza histórico de benchmarks, detalhes de relatórios e comparações históricas | `src/ai_analyst/evaluation/`, `src/ai_analyst/api/evaluation.py` |
+
+O subsistema experimental de ML é mantido separadamente e ainda não constitui um fluxo da aplicação.
 
 ### Pipeline de análise de negócio
 
@@ -533,6 +698,100 @@ Implementação principal:
 | `frontend/components/evaluation/benchmark-history.tsx` | Interface de histórico, detalhes e comparação |
 | `frontend/lib/evaluation.ts` | Integração do frontend com a API |
 
+**Distinção importante:** o AI Evaluation Engine avalia execuções de benchmarks de LLMs. Ele é separado do subsistema experimental de Machine Learning descrito a seguir.
+
+## Subsistema experimental de Machine Learning
+
+O repositório possui um subsistema modular de Machine Learning localizado em:
+
+`src/ai_analyst/ml/`
+
+Seu objetivo é oferecer suporte a experimentos controlados e reproduzíveis com o dataset sintético de delivery, com atenção especial à disponibilidade temporal, vazamento de dados, validação e integridade de artefatos.
+
+**Estado atual:**
+
+- Os 12 módulos funcionais foram implementados e auditados individualmente.
+- A suíte integrada de testes de ML passou em 855 testes em 23 de novembro de 2026.
+- A validação Ruff foi aprovada e 25 arquivos já estavam formatados durante a validação integrada.
+- O subsistema não está conectado à aplicação FastAPI.
+- Não existe endpoint `/ml` nem fluxo de ML no frontend.
+- A consolidação da orquestração de experimentos e do fluxo CLI permanece pendente.
+
+### Módulos implementados
+
+| Módulo | Responsabilidade |
+|---|---|
+| `schemas.py` | Configurações de experimentos, definições de features, tipos de tarefa, estados e contratos de resultado |
+| `features.py` | Catálogo de features e definições de disponibilidade temporal |
+| `datasets.py` | Acesso, validação e fingerprint dos conjuntos de dados |
+| `splitting.py` | Divisão e validação temporal dos conjuntos |
+| `preprocessing.py` | Transformações e preparação de dados para modelos |
+| `metrics.py` | Métricas de avaliação de Machine Learning |
+| `baselines.py` | Modelos de referência e avaliação de baselines |
+| `regression.py` | Modelos e experimentos de regressão |
+| `forecasting.py` | Modelos de previsão de demanda |
+| `classification.py` | Modelos de classificação |
+| `artifacts.py` | Persistência de artefatos, metadados e validação de integridade |
+| `history.py` | Histórico persistente de experimentos em SQLite |
+
+O `__init__.py` do pacote permanece vazio intencionalmente. Os módulos são importados diretamente, sem carregar automaticamente todos os componentes ou dependências opcionais.
+
+### Tipos de problemas experimentais
+
+As definições iniciais incluem:
+
+- **Previsão de demanda:** prever a quantidade diária de pedidos por cidade.
+- **Regressão de duração da entrega:** estimar a duração de entrega dos pedidos entregues.
+- **Classificação de cancelamento:** estimar a probabilidade de um pedido ser cancelado.
+
+Esses são casos de uso experimentais construídos sobre um dataset sintético. Eles ainda não estão disponíveis como funcionalidades do produto.
+
+### Validade temporal e prevenção de vazamento
+
+A disponibilidade das features é uma restrição central do subsistema.
+
+O fato de um campo estar presente no banco analítico não comprova que ele estaria disponível no instante da previsão.
+
+O subsistema utiliza definições explícitas de features, momentos de previsão e modos de disponibilidade para distinguir:
+
+- Informações disponíveis na criação do pedido.
+- Informações que podem se tornar disponíveis após a atribuição do entregador ou a preparação do restaurante.
+- Informações disponíveis somente após a conclusão da entrega.
+
+Features retrospectivas, como a condição meteorológica realizada no dia no dataset atual, não devem ser apresentadas como entradas operacionais quando não seriam conhecidas no instante de inferência.
+
+### Histórico de experimentos e artefatos
+
+O histórico de experimentos é armazenado separadamente do banco analítico:
+
+`data/ml/history.sqlite3`
+
+O histórico registra configurações, features, fingerprints do dataset, seeds, hiperparâmetros, identificadores de modelos, métricas, estados de execução e timestamps.
+
+O módulo de artefatos oferece persistência de modelos, metadados JSON e verificações de integridade SHA-256. A desserialização de modelos exige confiança explícita.
+
+Esses componentes fornecem uma base para reprodutibilidade dos experimentos. Um fluxo completo de execução, um manifesto do ambiente e um registro operacional de modelos ainda são trabalhos futuros.
+
+### Instalação opcional
+
+As dependências de Machine Learning são declaradas no grupo opcional `ml`.
+
+Para uma instalação de desenvolvimento que também inclua as dependências de ML:
+
+```powershell
+pip install -e ".[dev,ml]"
+```
+
+Essa instalação opcional não conecta o ML à API ou ao frontend.
+
+### Documentação de ML
+
+A especificação técnica está em:
+
+[`docs/ml/ML_EXPERIMENT_SPEC.md`](docs/ml/ML_EXPERIMENT_SPEC.md)
+
+Ela descreve as premissas do dataset, os problemas experimentais, os contratos temporais de features, a arquitetura, a persistência e as limitações restantes.
+
 ## Superfície da API
 
 A aplicação FastAPI disponibiliza as seguintes áreas:
@@ -548,6 +807,8 @@ A aplicação FastAPI disponibiliza as seguintes áreas:
 | Evaluation Engine | Histórico de benchmarks, detalhes de relatórios e comparação histórica |
 
 A documentação interativa da API fica disponível localmente em `http://127.0.0.1:8000/docs`.
+
+**Atualmente não existem rotas de Machine Learning na API.** O subsistema de ML permanece independente da API da aplicação.
 
 ## Arquitetura
 
@@ -581,7 +842,14 @@ flowchart TD
 
     AG -.- CACHE["Cache em memória"]
     API -.- AH["Histórico de análises SQLite"]
+
+    DB -.-> MLDS["Acesso aos dados para ML"]
+    MLDS --> ML["Subsistema experimental de ML independente"]
+    ML --> MLH["Histórico de experimentos SQLite"]
+    ML --> MLA["Artefatos e metadados de modelos"]
 ```
+
+O fluxo de ML aparece separado para representar seu acesso ao dataset analítico existente. Ele não participa atualmente do fluxo de requisições da FastAPI ou do frontend.
 
 ### Decisões de arquitetura
 
@@ -589,9 +857,10 @@ flowchart TD
 - **Abstração de provedores:** os provedores de LLM compartilham uma interface, permitindo selecionar um modelo sem acoplar o agente a um único SDK.
 - **Validação do SQL antes da execução:** o SQL gerado é analisado e validado como AST antes de chegar ao banco.
 - **Acesso analítico somente leitura:** o DuckDB funciona em modo somente leitura, com acesso externo desabilitado e configuração travada.
-- **Persistência separada por responsabilidade:** os dados analíticos ficam no DuckDB, enquanto histórico de análises e projetos usam SQLite.
+- **Persistência separada por responsabilidade:** os dados analíticos ficam no DuckDB, enquanto histórico de análises e projetos usam SQLite. O histórico de experimentos de ML utiliza outro banco SQLite independente.
 - **Compatibilidade na avaliação:** comparações históricas verificam dataset, provedor e modelo antes de calcular diferenças.
 - **Observabilidade:** request IDs, tempos de execução, métricas de LLM e tratamento controlado de erros facilitam a inspeção do comportamento da aplicação.
+- **Isolamento de ML:** os módulos de Machine Learning permanecem independentes da API e dos fluxos da aplicação até que sua integração seja implementada explicitamente.
 
 ## Segurança e confiabilidade
 
@@ -609,7 +878,7 @@ Estes controles foram projetados para restringir as consultas geradas por LLM ao
 | Resiliência dos provedores | Retry com backoff e tratamento controlado de erros |
 | Correção de SQL | Erros recuperáveis podem gerar até duas tentativas de correção |
 
-O repositório inclui testes automatizados para guardrails de SQL, execução de consultas, retry de LLM, cache, histórico de análises, avaliação e comportamento da API.
+O repositório inclui testes automatizados para guardrails de SQL, execução de consultas, retry de LLM, cache, histórico de análises, avaliação, comportamento da API e módulos isolados de ML.
 
 ## Conjunto de dados
 
@@ -640,7 +909,8 @@ Dos 60.000 pedidos:
 | Frontend | Next.js 16.4.6, React 19, TypeScript, Tailwind CSS |
 | Dados | DuckDB, SQLite, Pandas, NumPy |
 | IA | Gemini (`google-genai`), OpenAI, Anthropic |
-| Avaliação | Runner de benchmarks, relatórios e comparação histórica |
+| Avaliação de LLMs | Runner de benchmarks, relatórios e comparação histórica |
+| Machine Learning | Scikit-learn e Statsmodels como dependências opcionais |
 | Segurança | SQLGlot |
 | Visualização | Recharts |
 | Qualidade do backend | Pytest, Ruff |
@@ -709,11 +979,25 @@ npm run dev
 
 Abra `http://localhost:3000` no navegador. Use `localhost` porque a configuração CORS da API permite `http://localhost:3000`.
 
+### 6. Instalar dependências opcionais de ML
+
+A aplicação principal não exige as dependências opcionais de ML.
+
+Para instalar os grupos de desenvolvimento e ML juntos em um ambiente novo:
+
+```powershell
+pip install -e ".[dev,ml]"
+```
+
+O subsistema ML permanece independente da API e do frontend depois da instalação.
+
 ## Testes e qualidade
 
-Os resultados abaixo foram verificados localmente em **17 de novembro de 2026**. São resultados de um momento específico, não uma garantia de que todo ambiente terá tempos de execução idênticos.
+As contagens de testes e os resultados de execução são registrados com suas respectivas datas e escopos. Resultados de datas ou subconjuntos diferentes não devem ser somados e apresentados como um único total atual.
 
-### Backend
+### Validação geral do backend
+
+Os resultados completos abaixo foram verificados localmente em **17 de novembro de 2026**:
 
 ```powershell
 python -m pytest -q
@@ -721,11 +1005,35 @@ ruff check src tests
 ruff format --check src tests
 ```
 
-Resultados verificados:
+Resultados anteriormente verificados:
 
-- **1.214 testes aprovados**.
+- **1.214 testes aprovados.**
 - Verificações do Ruff aprovadas.
 - 77 arquivos Python já formatados.
+
+Esse é um resultado histórico da suíte completa em 17 de novembro de 2026, não uma nova execução de toda a suíte em 23 de novembro.
+
+### Validação de Machine Learning
+
+As 12 suítes de testes dos módulos de ML foram executadas em conjunto em **23 de novembro de 2026**.
+
+Resultados verificados:
+
+- **855 testes de ML aprovados** em 26,61 segundos.
+- Verificações do Ruff aprovadas.
+- 25 arquivos já formatados durante a validação focada em ML.
+
+A validação contemplou:
+
+- Schemas e contratos de features.
+- Acesso e integridade dos datasets.
+- Divisão temporal e preprocessing.
+- Métricas e baselines.
+- Regressão, classificação e previsão de demanda.
+- Persistência e validação de artefatos.
+- Histórico de experimentos.
+
+Esses 855 testes são específicos do subsistema ML. Não representam uma contagem adicional da suíte completa do backend.
 
 ### Frontend
 
@@ -737,7 +1045,7 @@ npx tsc --noEmit
 npm run build
 ```
 
-Resultados verificados:
+Resultados anteriormente verificados:
 
 - ESLint concluído sem erros ou avisos.
 - TypeScript concluído sem erros.
@@ -776,7 +1084,7 @@ O card de linguagens reflete toda a conta do GitHub, não apenas este projeto.
 
 ## Próximos passos
 
-### Implementado
+### Capacidades da aplicação implementadas
 
 - [x] Análise de negócio em linguagem natural com SQL gerado por LLM.
 - [x] Guardrails de SQL por AST e execução analítica somente leitura.
@@ -785,7 +1093,22 @@ O card de linguagens reflete toda a conta do GitHub, não apenas este projeto.
 - [x] AI Evaluation Engine com histórico de benchmarks e detalhes dos relatórios.
 - [x] Comparação histórica entre relatórios de benchmark compatíveis.
 
-### Melhorias futuras
+### Subsistema experimental de ML
+
+- [x] Contratos de ML e definições de disponibilidade de features.
+- [x] Acesso e validação de datasets.
+- [x] Divisão temporal e preprocessing.
+- [x] Módulos de baselines, regressão, previsão de demanda e classificação.
+- [x] Métricas de ML, histórico de experimentos e persistência de artefatos.
+- [x] Validação individual e integrada dos módulos de ML.
+- [ ] Consolidar a orquestração de experimentos e a execução por CLI.
+- [ ] Completar os metadados de reprodutibilidade, incluindo janelas temporais e versões de dependências.
+- [ ] Reproduzir benchmarks históricos pelo fluxo consolidado de experimentos.
+- [ ] Definir e validar instantes operacionais de previsão e disponibilidade das features.
+- [ ] Integrar capacidades selecionadas de ML à API backend.
+- [ ] Desenvolver a experiência de ML no frontend e os testes de integração.
+
+### Outras melhorias
 
 - [ ] Expandir os datasets de benchmark e a cobertura dos casos de avaliação.
 - [ ] Comparação de benchmarks entre provedores com critérios explícitos de compatibilidade.

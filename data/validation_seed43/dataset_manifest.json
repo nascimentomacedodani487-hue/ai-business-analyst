@@ -1,0 +1,42 @@
+{
+  "manifest_schema_version": 1,
+  "dataset": {
+    "name": "Synthetic Delivery Dataset",
+    "version": "v1",
+    "period": "2025",
+    "description": "Amostra sintética independente para validação temporal de experimentos de classificação."
+  },
+  "generation": {
+    "module": "ai_analyst.data.generate",
+    "function": "generate_tables",
+    "source_file": "src/ai_analyst/data/generate.py",
+    "parameters": {
+      "seed": 43,
+      "n_orders": 60000
+    }
+  },
+  "storage": {
+    "format": "DuckDB",
+    "path": "data/validation_seed43/delivery.duckdb"
+  },
+  "row_counts": {
+    "restaurants": 200,
+    "customers": 5000,
+    "couriers": 300,
+    "orders": 60000
+  },
+  "order_status_counts": {
+    "canceled": 2142,
+    "delivered": 57858
+  },
+  "fingerprints": {
+    "algorithm": "sha256-canonical-v2",
+    "global_sha256": "f440f9213f7c3aa8782b1ba1a45df71eff41f4f3d0876714ca3008603cf7da63",
+    "tables": {
+      "restaurants": "ba0518cda748c076b703bd63c04060f363efb272573adf57c190d5151c0cd3b6",
+      "customers": "65805766f86e23e7ccb4c02f45665e0c837cd8b143af0ad8bc71767d349ae788",
+      "couriers": "6ef01f5e37a40dbe285591215b8aef7aa0a5c431a5abb00a966f79181ecefb42",
+      "orders": "b9cdcaed74dd5f1d38539215dba578088a8e96a2cd899d12563b2727ed16470b"
+    }
+  }
+}
