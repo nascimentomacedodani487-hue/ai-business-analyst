@@ -62,107 +62,43 @@ jobs:
           python -m pip check
 
       # ----------------------------------------------------
-      # GENERATE SYNTHETIC DATABASES V1 AND V2
+      # GENERATE AND VALIDATE DATASETS V1 AND V2
       # ----------------------------------------------------
 
-      - name: Generate synthetic delivery databases
+      - name: Generate and validate synthetic delivery datasets
         run: |
           python - <<'PY'
-          from pathlib import Path
-
-          import duckdb
-
-          from ai_analyst.data.db import build_database_v2
-          from ai_analyst.data.generate import generate_tables
+          from ai_analyst.data.db import (
+              build_database,
+              build_database_v2,
+          )
           from ai_analyst.ml.datasets import load_delivery_dataset
 
 
-          DATABASE_PATH = Path("data/delivery.duckdb")
-
-          EXPECTED_COUNTS = {
-              "restaurants": 200,
-              "customers": 5_000,
-              "couriers": 300,
-              "orders": 60_000,
-          }
-
-          DATABASE_PATH.parent.mkdir(
-              parents=True,
-              exist_ok=True,
-          )
-
           # ------------------------------------------------
-          # Generate deterministic synthetic dataset v1.
+          # Generate dataset v1 using the official builder.
           # ------------------------------------------------
 
-          tables = generate_tables(
+          database_v1_path = build_database(
               seed=42,
               n_orders=60_000,
           )
 
-          if set(tables) != set(EXPECTED_COUNTS):
-              raise RuntimeError(
-                  "Unexpected database tables: "
-                  f"{sorted(tables)}"
-              )
+          print(
+              f"[OK] Dataset v1 generated: {database_v1_path}"
+          )
 
-          with duckdb.connect(
-              str(DATABASE_PATH)
-          ) as connection:
-
-              for table_name, dataframe in tables.items():
-
-                  expected_count = EXPECTED_COUNTS[table_name]
-                  generated_count = len(dataframe)
-
-                  if generated_count != expected_count:
-                      raise RuntimeError(
-                          f"Invalid row count for {table_name}: "
-                          f"expected={expected_count}, "
-                          f"actual={generated_count}"
-                      )
-
-                  connection.register(
-                      "_generated_dataframe",
-                      dataframe,
-                  )
-
-                  connection.execute(
-                      f'''
-                      CREATE OR REPLACE TABLE "{table_name}"
-                      AS SELECT * FROM _generated_dataframe
-                      '''
-                  ).fetchall()
-
-                  connection.unregister(
-                      "_generated_dataframe"
-                  )
-
-                  actual_count = connection.execute(
-                      f'SELECT COUNT(*) FROM "{table_name}"'
-                  ).fetchone()[0]
-
-                  if actual_count != expected_count:
-                      raise RuntimeError(
-                          f"Database validation failed for {table_name}: "
-                          f"expected={expected_count}, "
-                          f"actual={actual_count}"
-                      )
-
-                  print(
-                      f"[OK] v1 {table_name}: "
-                      f"{actual_count:,} records"
-                  )
+          # Validate v1 against its schema and manifest.
+          load_delivery_dataset(
+              version="v1",
+          )
 
           print(
-              f"\n[OK] Dataset v1 generated: "
-              f"{DATABASE_PATH}"
+              "[OK] Dataset v1 validated."
           )
 
           # ------------------------------------------------
-          # Generate independent synthetic dataset v2.
-          # The builder preserves the v1 database and
-          # publishes the v2 database atomically.
+          # Generate dataset v2 using the official builder.
           # ------------------------------------------------
 
           database_v2_path = build_database_v2(
@@ -171,21 +107,17 @@ jobs:
           )
 
           print(
-              f"[OK] Dataset v2 generated: "
-              f"{database_v2_path}"
+              f"[OK] Dataset v2 generated: {database_v2_path}"
           )
 
-          # ------------------------------------------------
-          # Validate v2 database against its manifest,
-          # row counts, schema, and SHA-256 fingerprints.
-          # ------------------------------------------------
-
+          # Validate v2 against its schema, manifest,
+          # row counts, and SHA-256 fingerprints.
           load_delivery_dataset(
               version="v2",
           )
 
           print(
-              "[OK] Dataset v2 manifest and fingerprints validated."
+              "[OK] Dataset v2 validated."
           )
           PY
 
