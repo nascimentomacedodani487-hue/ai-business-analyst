@@ -384,6 +384,48 @@ function validateRandomSeed(randomSeed: number): void {
 }
 
 /**
+ * Leitura do campo "Random seed" do formulário de experimentos (B06).
+ *
+ * - omitted: texto vazio ou só com espaços. O formulário não envia
+ *   random_seed, e o backend aplica o padrão (42).
+ * - valid: inteiro decimal sem sinal, entre 0 e 4294967295. Espaços nas
+ *   extremidades são descartados.
+ * - invalid: qualquer outro texto, inclusive negativo, "-0", decimal,
+ *   notação científica, texto e valores fora do intervalo. Nada é
+ *   convertido: o formulário deve recusar o envio.
+ *
+ * Substitui Number(texto), que transformava texto vazio em 0.
+ */
+export type RandomSeedInput =
+  | { status: "omitted" }
+  | { status: "valid"; value: number }
+  | { status: "invalid" };
+
+export function parseRandomSeed(raw: string): RandomSeedInput {
+  if (typeof raw !== "string") {
+    return { status: "invalid" };
+  }
+
+  const text = raw.trim();
+
+  if (!text) {
+    return { status: "omitted" };
+  }
+
+  if (!/^[0-9]+$/.test(text)) {
+    return { status: "invalid" };
+  }
+
+  const value = Number(text);
+
+  if (!Number.isSafeInteger(value) || value > 2 ** 32 - 1) {
+    return { status: "invalid" };
+  }
+
+  return { status: "valid", value };
+}
+
+/**
  * Constrói os parâmetros de paginação de uma consulta visual.
  *
  * Por padrão, mantém o limite convencional de 100 registros.
